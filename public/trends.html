@@ -369,7 +369,7 @@ function fillRankTable(tableEl, ranked, unit, decimals, baseline, recentCutoff) 
     hrow.appendChild(th);
   });
   const tbody = tableEl.createTBody();
-  for (let i = 0; i < Math.min(5, ranked.length); i++) {
+  for (let i = 0; i < Math.min(15, ranked.length); i++) {
     const [year, value] = ranked[i];
     const row = tbody.insertRow();
     if (year >= recentCutoff) row.className = 'recent';
