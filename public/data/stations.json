@@ -5,6 +5,7 @@
     "startYear": 1871,
     "lat": 45.87,
     "lon": -66.54,
+    "fillFrom": [30309],
     "segments": [
       { "id": 6159, "until": 1951 },
       { "id": 6157, "until": 2010 },
