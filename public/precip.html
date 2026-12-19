@@ -98,12 +98,15 @@
   </div>
 
   <div class="chart-card">
-    <h2>Full time series · quarterly totals and 3-quarter average (mm)</h2>
+    <h2>Full time series · quarterly totals, 3-quarter and 11-year average (mm)</h2>
     <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;">
       <button id="toggle3qAvg" class="ts-toggle" data-active="true">
         <span style="display:inline-block;width:14px;height:3px;background:rgba(47,111,143,1);vertical-align:middle;margin-right:5px;border-radius:1px;"></span>3-quarter avg
       </button>
-      <button id="toggleONI" class="ts-toggle" data-active="true" style="display:none;">
+      <button id="toggleLongAvg" class="ts-toggle" data-active="true">
+        <span style="display:inline-block;width:14px;height:3px;background:rgba(26,35,48,0.85);vertical-align:middle;margin-right:5px;border-radius:1px;"></span>11-yr avg
+      </button>
+      <button id="toggleONI" class="ts-toggle" data-active="false" style="display:none;">
         <span style="display:inline-block;width:14px;height:3px;background:rgba(192,83,62,0.85);vertical-align:middle;margin-right:5px;border-radius:1px;"></span>ONI
       </button>
     </div>
@@ -347,6 +350,16 @@ function stats(values) {
     return (a !== null && b !== null && c !== null) ? +((a + b + c) / 3).toFixed(1) : null;
   });
 
+  // Longer-term trend: 11-year (44-quarter) centered average of the
+  // quarterly totals, same centered-rolling-average convention used for
+  // annual series elsewhere on the site (e.g. the 11-yr average on the
+  // extreme-precipitation and trends pages), just scaled from years to
+  // quarters. Needs at least half the window (22 of 44 quarters) present.
+  const tsLongAvg = tsQuarterly.map((_, i) => {
+    const window = tsQuarterly.slice(Math.max(0, i - 22), i + 22).filter(v => v !== null);
+    return window.length >= 22 ? +(window.reduce((a, b) => a + b, 0) / window.length).toFixed(1) : null;
+  });
+
   // Load ONI and align to tsQLabels
   let oniByKey = {};
   try {
@@ -389,6 +402,19 @@ function stats(values) {
       yAxisID: 'y',
       order: 2,
     },
+    {
+      label: '11-yr average (mm)',
+      data: tsLongAvg,
+      type: 'line',
+      borderColor: 'rgba(26,35,48,0.85)',
+      backgroundColor: 'transparent',
+      borderWidth: 2.5,
+      pointRadius: 0,
+      tension: 0.3,
+      spanGaps: true,
+      yAxisID: 'y',
+      order: 1,
+    },
   ];
 
   if (hasONI) {
@@ -400,7 +426,8 @@ function stats(values) {
       pointRadius: 0,
       tension: 0.3,
       yAxisID: 'yONI',
-      order: 1,
+      order: 0,
+      hidden: true,
       segment: {
         borderColor: ctx => {
           const v = ctx.p1.parsed.y;
@@ -446,7 +473,7 @@ function stats(values) {
     }
   });
 
-  // Toggle buttons — dataset indices: 0=quarterly bars, 1=3q avg, 2=ONI
+  // Toggle buttons — dataset indices: 0=quarterly bars, 1=3q avg, 2=11yr avg, 3=ONI
   function wireToggle(btnId, datasetIdx) {
     const btn = document.getElementById(btnId);
     btn.addEventListener('click', () => {
@@ -457,9 +484,10 @@ function stats(values) {
     });
   }
   wireToggle('toggle3qAvg', 1);
+  wireToggle('toggleLongAvg', 2);
   if (hasONI) {
     document.getElementById('toggleONI').style.display = '';
-    wireToggle('toggleONI', 2);
+    wireToggle('toggleONI', 3);
   }
 })();
 </script>
