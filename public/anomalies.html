@@ -33,6 +33,18 @@
     border: 1px solid var(--ink); padding: 3px 10px; border-radius: 2px;
   }
   main { max-width: 1000px; margin: 0 auto; padding: 24px; }
+  .controls {
+    display: flex; flex-wrap: wrap; gap: 16px; align-items: end;
+    background: #fff; border: 1px solid var(--line); padding: 16px;
+    border-radius: 4px; margin-bottom: 20px;
+    font-family: 'Helvetica Neue', Arial, sans-serif;
+  }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: #666; }
+  .chart-note {
+    font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.82rem;
+    color: #666; margin: -4px 0 12px;
+  }
   .status {
     font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.85rem;
     color: #777; margin: 4px 0 18px; min-height: 1.2em;
@@ -70,6 +82,17 @@
 </header>
 
 <main>
+  <div class="controls">
+    <div class="field">
+      <label for="fillGapsToggle">Gap-filling</label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:0.9rem;font-family:inherit;font-weight:normal;text-transform:none;letter-spacing:normal;color:inherit;padding:6px 0;">
+        <input type="checkbox" id="fillGapsToggle" disabled>
+        Fill temp gaps from nearby station
+      </label>
+    </div>
+  </div>
+  <p class="chart-note" id="fillGapsNote" style="margin:-12px 0 20px"></p>
+
   <div class="status" id="status">Loading data…</div>
 
   <div class="chart-card">
@@ -129,27 +152,72 @@ async function loadAll(cfg) {
       .then(r => r.ok ? r.text() : null).catch(() => null);
   }));
 
-  const byMMDD = {};  // climatological pools: { [mmdd]: { max: [], min: [] } }
-  const byYear = {};  // observations: { [year]: { max: { [mmdd]: val }, min: { [mmdd]: val } } }
-
+  const days = [];
   let loaded = 0;
   for (let yi = 0; yi < YEARS.length; yi++) {
     const text = texts[yi];
     if (!text) continue;
     loaded++;
-    const year = YEARS[yi];
-    byYear[year] = { max: {}, min: {} };
-    for (const row of parseCSV(text)) {
-      const mmdd = row.date.slice(5);
-      if (!byMMDD[mmdd]) byMMDD[mmdd] = { max: [], min: [] };
-      if (row.max !== null) { byMMDD[mmdd].max.push(row.max); byYear[year].max[mmdd] = row.max; }
-      if (row.min !== null) { byMMDD[mmdd].min.push(row.min); byYear[year].min[mmdd] = row.min; }
-    }
+    for (const row of parseCSV(text)) days.push({ d: row.date, max: row.max, min: row.min });
   }
-  const loadedYears = Object.keys(byYear).map(Number);
-  const range = loadedYears.length ? ` (${Math.min(...loadedYears)}–${Math.max(...loadedYears)})` : '';
+  days.sort((a, b) => a.d < b.d ? -1 : a.d > b.d ? 1 : 0);
+
+  const loadedYears = new Set(days.map(d => parseInt(d.d.slice(0, 4))));
+  const range = loadedYears.size ? ` (${Math.min(...loadedYears)}–${Math.max(...loadedYears)})` : '';
   document.getElementById('status').textContent = `Loaded ${loaded} years of data${range}${stationCompositionNote(cfg)}.`;
+  return days;
+}
+
+function buildAgg(days) {
+  const byMMDD = {};  // climatological pools: { [mmdd]: { max: [], min: [] } }
+  const byYear = {};  // observations: { [year]: { max: { [mmdd]: val }, min: { [mmdd]: val } } }
+  for (const day of days) {
+    const year = parseInt(day.d.slice(0, 4));
+    const mmdd = day.d.slice(5);
+    if (!byYear[year]) byYear[year] = { max: {}, min: {} };
+    if (!byMMDD[mmdd]) byMMDD[mmdd] = { max: [], min: [] };
+    if (day.max !== null) { byMMDD[mmdd].max.push(day.max); byYear[year].max[mmdd] = day.max; }
+    if (day.min !== null) { byMMDD[mmdd].min.push(day.min); byYear[year].min[mmdd] = day.min; }
+  }
   return { byMMDD, byYear };
+}
+
+async function fillGapsFromNearby(days, cfg) {
+  const fallbackIds = cfg.fillFrom || [];
+  if (!fallbackIds.length || !days.length) return { days, filledCount: 0, bySource: {} };
+  const startYear = parseInt(days[0].d.slice(0, 4));
+  const endYear = parseInt(days[days.length - 1].d.slice(0, 4));
+  const years = Array.from({length: endYear - startYear + 1}, (_, i) => startYear + i);
+  const sourceRows = {};
+  for (const id of fallbackIds) {
+    const texts = await Promise.all(years.map(year =>
+      fetch(`data/weather-${id}-${year}.csv`).then(r => r.ok ? r.text() : null).catch(() => null)
+    ));
+    const byDate = new Map();
+    for (const text of texts) {
+      if (!text) continue;
+      for (const row of parseCSV(text)) byDate.set(row.date, row);
+    }
+    sourceRows[id] = byDate;
+  }
+  const bySource = {};
+  let filledCount = 0;
+  const filled = days.map(day => {
+    if (day.max !== null && day.min !== null) return day;
+    for (const id of fallbackIds) {
+      const src = sourceRows[id].get(day.d);
+      if (!src) continue;
+      const patch = {};
+      if (day.max === null && src.max !== null) patch.max = src.max;
+      if (day.min === null && src.min !== null) patch.min = src.min;
+      if (Object.keys(patch).length === 0) continue;
+      filledCount++;
+      bySource[id] = (bySource[id] || 0) + 1;
+      return { ...day, ...patch };
+    }
+    return day;
+  });
+  return { days: filled, filledCount, bySource };
 }
 
 function stats(values) {
@@ -221,35 +289,69 @@ function makeAnomalyChart(canvasId, datasets) {
   document.getElementById('endYear').textContent = endYear;
   YEARS = Array.from({length: endYear - cfg.startYear + 1}, (_, i) => cfg.startYear + i);
 
-  const { byMMDD, byYear } = await loadAll(cfg);
+  let maxChart = null, minChart = null;
 
-  // Max temp: days above mean+1σ / mean+2σ
-  const { thresh1: maxT1, thresh2: maxT2 } = buildThresholds(byMMDD, 'max', +1);
-  const maxCounts1 = countDays(byYear, 'max', maxT1, (v, t) => v > t);
-  const maxCounts2 = countDays(byYear, 'max', maxT2, (v, t) => v > t);
+  function renderAll({ byMMDD, byYear }) {
+    // Max temp: days above mean+1σ / mean+2σ
+    const { thresh1: maxT1, thresh2: maxT2 } = buildThresholds(byMMDD, 'max', +1);
+    const maxCounts1 = countDays(byYear, 'max', maxT1, (v, t) => v > t);
+    const maxCounts2 = countDays(byYear, 'max', maxT2, (v, t) => v > t);
 
-  // Min temp: days below mean−1σ / mean−2σ
-  const { thresh1: minT1, thresh2: minT2 } = buildThresholds(byMMDD, 'min', -1);
-  const minCounts1 = countDays(byYear, 'min', minT1, (v, t) => v < t);
-  const minCounts2 = countDays(byYear, 'min', minT2, (v, t) => v < t);
+    // Min temp: days below mean−1σ / mean−2σ
+    const { thresh1: minT1, thresh2: minT2 } = buildThresholds(byMMDD, 'min', -1);
+    const minCounts1 = countDays(byYear, 'min', minT1, (v, t) => v < t);
+    const minCounts2 = countDays(byYear, 'min', minT2, (v, t) => v < t);
 
-  // Expected counts under normality (symmetric)
-  const expected1 = YEARS.map(() => +(365 * 0.1587).toFixed(1)); // ~58 days
-  const expected2 = YEARS.map(() => +(365 * 0.0228).toFixed(1)); // ~8 days
+    // Expected counts under normality (symmetric)
+    const expected1 = YEARS.map(() => +(365 * 0.1587).toFixed(1)); // ~58 days
+    const expected2 = YEARS.map(() => +(365 * 0.0228).toFixed(1)); // ~8 days
 
-  makeAnomalyChart('maxAnomaliesChart', [
-    { label: 'Days above mean + 1σ', data: maxCounts1, backgroundColor: 'rgba(192,83,62,0.55)', borderColor: 'rgba(192,83,62,1)', borderWidth: 1 },
-    { label: 'Days above mean + 2σ', data: maxCounts2, backgroundColor: 'rgba(26,35,48,0.6)',   borderColor: 'rgba(26,35,48,1)',   borderWidth: 1 },
-    { label: 'Expected >1σ (~58 days)', data: expected1, type: 'line', borderColor: 'rgba(192,83,62,0.6)', backgroundColor: 'transparent', borderWidth: 1.5, borderDash: [5,4], pointRadius: 0 },
-    { label: 'Expected >2σ (~8 days)',  data: expected2, type: 'line', borderColor: 'rgba(26,35,48,0.4)',  backgroundColor: 'transparent', borderWidth: 1.5, borderDash: [5,4], pointRadius: 0 },
-  ]);
+    if (maxChart) maxChart.destroy();
+    if (minChart) minChart.destroy();
 
-  makeAnomalyChart('minAnomaliesChart', [
-    { label: 'Days below mean − 1σ', data: minCounts1, backgroundColor: 'rgba(47,111,143,0.55)', borderColor: 'rgba(47,111,143,1)', borderWidth: 1 },
-    { label: 'Days below mean − 2σ', data: minCounts2, backgroundColor: 'rgba(26,35,48,0.6)',    borderColor: 'rgba(26,35,48,1)',    borderWidth: 1 },
-    { label: 'Expected <1σ (~58 days)', data: expected1, type: 'line', borderColor: 'rgba(47,111,143,0.6)', backgroundColor: 'transparent', borderWidth: 1.5, borderDash: [5,4], pointRadius: 0 },
-    { label: 'Expected <2σ (~8 days)',  data: expected2, type: 'line', borderColor: 'rgba(26,35,48,0.4)',   backgroundColor: 'transparent', borderWidth: 1.5, borderDash: [5,4], pointRadius: 0 },
-  ]);
+    maxChart = makeAnomalyChart('maxAnomaliesChart', [
+      { label: 'Days above mean + 1σ', data: maxCounts1, backgroundColor: 'rgba(192,83,62,0.55)', borderColor: 'rgba(192,83,62,1)', borderWidth: 1 },
+      { label: 'Days above mean + 2σ', data: maxCounts2, backgroundColor: 'rgba(26,35,48,0.6)',   borderColor: 'rgba(26,35,48,1)',   borderWidth: 1 },
+      { label: 'Expected >1σ (~58 days)', data: expected1, type: 'line', borderColor: 'rgba(192,83,62,0.6)', backgroundColor: 'transparent', borderWidth: 1.5, borderDash: [5,4], pointRadius: 0 },
+      { label: 'Expected >2σ (~8 days)',  data: expected2, type: 'line', borderColor: 'rgba(26,35,48,0.4)',  backgroundColor: 'transparent', borderWidth: 1.5, borderDash: [5,4], pointRadius: 0 },
+    ]);
+
+    minChart = makeAnomalyChart('minAnomaliesChart', [
+      { label: 'Days below mean − 1σ', data: minCounts1, backgroundColor: 'rgba(47,111,143,0.55)', borderColor: 'rgba(47,111,143,1)', borderWidth: 1 },
+      { label: 'Days below mean − 2σ', data: minCounts2, backgroundColor: 'rgba(26,35,48,0.6)',    borderColor: 'rgba(26,35,48,1)',    borderWidth: 1 },
+      { label: 'Expected <1σ (~58 days)', data: expected1, type: 'line', borderColor: 'rgba(47,111,143,0.6)', backgroundColor: 'transparent', borderWidth: 1.5, borderDash: [5,4], pointRadius: 0 },
+      { label: 'Expected <2σ (~8 days)',  data: expected2, type: 'line', borderColor: 'rgba(26,35,48,0.4)',   backgroundColor: 'transparent', borderWidth: 1.5, borderDash: [5,4], pointRadius: 0 },
+    ]);
+  }
+
+  const rawDays = await loadAll(cfg);
+  renderAll(buildAgg(rawDays));
+
+  const fillToggle = document.getElementById('fillGapsToggle');
+  const fillNote = document.getElementById('fillGapsNote');
+  if (cfg.fillFrom && cfg.fillFrom.length && !cfg.virtual) {
+    fillToggle.disabled = false;
+    fillNote.textContent = `Nearby station available to fill max/min temperature gaps: ${cfg.fillFrom.join(', ')}.`;
+    fillToggle.addEventListener('change', async () => {
+      fillToggle.disabled = true;
+      let sourceDays = rawDays;
+      if (fillToggle.checked) {
+        document.getElementById('status').textContent = 'Loading nearby-station data…';
+        const result = await fillGapsFromNearby(rawDays, cfg);
+        sourceDays = result.days;
+        const bySourceText = Object.entries(result.bySource).map(([id, n]) => `${n} from station ${id}`).join(', ');
+        fillNote.textContent = result.filledCount
+          ? `Gap-filling ON: ${result.filledCount} day(s) filled (${bySourceText}).`
+          : 'Gap-filling ON: no gaps found to fill.';
+      } else {
+        fillNote.textContent = `Nearby station available to fill max/min temperature gaps: ${cfg.fillFrom.join(', ')}.`;
+      }
+      renderAll(buildAgg(sourceDays));
+      fillToggle.disabled = false;
+    });
+  } else {
+    fillNote.textContent = 'No nearby station curated for gap-filling at this location.';
+  }
 })();
 </script>
 </body>

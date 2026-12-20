@@ -127,6 +127,10 @@
     color: #444;
   }
   .stats-row strong { color: var(--ink); }
+  .chart-note {
+    font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.82rem;
+    color: #666; margin: -4px 0 12px;
+  }
 </style>
 </head>
 <body>
@@ -172,7 +176,15 @@
       <label for="fileInput">Or load CSV file</label>
       <input type="file" id="fileInput" accept=".csv">
     </div>
+    <div class="field">
+      <label for="fillGapsToggle">Gap-filling</label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:0.9rem;font-family:inherit;font-weight:normal;text-transform:none;letter-spacing:normal;color:inherit;padding:6px 0;">
+        <input type="checkbox" id="fillGapsToggle" disabled>
+        Fill temp gaps from nearby station
+      </label>
+    </div>
   </div>
+  <p class="chart-note" id="fillGapsNote" style="margin:-12px 0 20px"></p>
   <div class="status" id="status"></div>
 
   <div class="chart-card">
@@ -402,16 +414,69 @@ function stationForYear(year) {
   return stationIdForYear(activeCfg, parseInt(year));
 }
 
+async function fillGapsFromNearbyYear(rows, year, cfg) {
+  const fallbackIds = cfg.fillFrom || [];
+  if (!fallbackIds.length || !rows.length) return { rows, filledCount: 0, bySource: {} };
+  const byId = {};
+  for (const id of fallbackIds) {
+    try {
+      const resp = await fetch(`data/weather-${id}-${year}.csv`);
+      if (!resp.ok) continue;
+      const text = await resp.text();
+      const map = new Map();
+      for (const r of parseCSV(text)) map.set(r.date, r);
+      byId[id] = map;
+    } catch (err) { /* source unavailable for this year, skip */ }
+  }
+  const bySource = {};
+  let filledCount = 0;
+  const filled = rows.map(row => {
+    if (row.max !== null && row.min !== null) return row;
+    for (const id of fallbackIds) {
+      const map = byId[id];
+      if (!map) continue;
+      const src = map.get(row.date);
+      if (!src) continue;
+      const patch = {};
+      if (row.max === null && src.max !== null) patch.max = src.max;
+      if (row.min === null && src.min !== null) patch.min = src.min;
+      if (Object.keys(patch).length === 0) continue;
+      filledCount++;
+      bySource[id] = (bySource[id] || 0) + 1;
+      return { ...row, ...patch };
+    }
+    return row;
+  });
+  return { rows: filled, filledCount, bySource };
+}
+
+function fillGapsNoteDefault(cfg) {
+  return `Nearby station available to fill max/min temperature gaps: ${cfg.fillFrom.join(', ')}.`;
+}
+
 async function loadYear(year) {
   const station = stationForYear(year);
   const status = document.getElementById('status');
+  const fillToggle = document.getElementById('fillGapsToggle');
+  const fillNote = document.getElementById('fillGapsNote');
   status.textContent = `Loading ${year} (station ${station}) …`;
   try {
     const resp = await fetch(`data/weather-${station}-${year}.csv`);
     if (!resp.ok) throw new Error(`No saved data found for ${year} on station ${station} — run the GitHub Action to fetch it.`);
     const text = await resp.text();
-    const rows = parseCSV(text);
+    let rows = parseCSV(text);
     if (!rows.length) throw new Error('File was empty or could not be parsed.');
+    const hasFillSource = activeCfg.fillFrom && activeCfg.fillFrom.length;
+    if (fillToggle.checked && hasFillSource) {
+      const result = await fillGapsFromNearbyYear(rows, year, activeCfg);
+      rows = result.rows;
+      const bySourceText = Object.entries(result.bySource).map(([id, n]) => `${n} day(s) from station ${id}`).join(', ');
+      fillNote.textContent = result.filledCount
+        ? `Gap-filling ON: ${result.filledCount} day(s) filled (${bySourceText}). Temperature only.`
+        : 'Gap-filling ON: no gaps found to fill this year.';
+    } else if (hasFillSource) {
+      fillNote.textContent = fillGapsNoteDefault(activeCfg);
+    }
     renderData(rows);
     status.textContent = `Loaded ${rows.length} days for ${year} (station ${station}).`;
   } catch (err) {
@@ -465,6 +530,17 @@ function populateRawStationSelect(cfg) {
   yearEl.min = activeCfg.startYear;
   yearEl.max = thisYear;
   yearEl.value = thisYear;
+
+  const fillToggle = document.getElementById('fillGapsToggle');
+  const fillNote = document.getElementById('fillGapsNote');
+  if (activeCfg.fillFrom && activeCfg.fillFrom.length && !activeCfg.virtual) {
+    fillToggle.disabled = false;
+    fillNote.textContent = fillGapsNoteDefault(activeCfg);
+    fillToggle.addEventListener('change', () => loadYear(yearEl.value));
+  } else {
+    fillToggle.disabled = true;
+    fillNote.textContent = 'No nearby station curated for gap-filling at this location.';
+  }
 
   loadYear(yearEl.value);
 })();

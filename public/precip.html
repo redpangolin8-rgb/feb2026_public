@@ -33,6 +33,18 @@
     border: 1px solid var(--ink); padding: 3px 10px; border-radius: 2px;
   }
   main { max-width: 1000px; margin: 0 auto; padding: 24px; }
+  .controls {
+    display: flex; flex-wrap: wrap; gap: 16px; align-items: end;
+    background: #fff; border: 1px solid var(--line); padding: 16px;
+    border-radius: 4px; margin-bottom: 20px;
+    font-family: 'Helvetica Neue', Arial, sans-serif;
+  }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: #666; }
+  .chart-note {
+    font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.82rem;
+    color: #666; margin: -4px 0 12px;
+  }
   .status {
     font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.85rem;
     color: #777; margin: 4px 0 18px; min-height: 1.2em;
@@ -78,6 +90,17 @@
 </header>
 
 <main>
+  <div class="controls">
+    <div class="field">
+      <label for="fillGapsToggle">Gap-filling</label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:0.9rem;font-family:inherit;font-weight:normal;text-transform:none;letter-spacing:normal;color:inherit;padding:6px 0;">
+        <input type="checkbox" id="fillGapsToggle" disabled>
+        Fill precip gaps from nearby station
+      </label>
+    </div>
+  </div>
+  <p class="chart-note" id="fillGapsNote" style="margin:-12px 0 20px"></p>
+
   <div class="status" id="status">Loading data…</div>
 
   <div class="chart-card">
@@ -155,40 +178,80 @@ async function loadAll(cfg) {
       .then(r => r.ok ? r.text() : null).catch(() => null);
   }));
 
-  // monthlyTotals[month][year] = total mm for that month/year (null if data missing)
-  // yearMonthly[year][month]   = same data, transposed for the per-year chart
-  const monthlyTotals = Array.from({length: 12}, () => ({}));
-  const yearMonthly   = {};
-
+  const days = [];  // chronological {date, precip}
   let loaded = 0;
   for (let yi = 0; yi < YEARS.length; yi++) {
     const text = texts[yi];
     if (!text) continue;
     loaded++;
-    const year = YEARS[yi];
-    const monthSums   = Array(12).fill(0);
-    const monthCounts = Array(12).fill(0);  // days with valid precip data
+    for (const row of parseCSV(text)) days.push(row);
+  }
+  days.sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
 
-    for (const row of parseCSV(text)) {
-      const month = parseInt(row.date.slice(5, 7)) - 1;
-      if (row.precip !== null) {
-        monthSums[month]   += row.precip;
-        monthCounts[month] += 1;
-      }
+  const loadedYears = new Set(days.map(d => parseInt(d.date.slice(0, 4))));
+  const range = loadedYears.size ? ` (${Math.min(...loadedYears)}–${Math.max(...loadedYears)})` : '';
+  document.getElementById('status').textContent = `Loaded ${loaded} years of data${range}${stationCompositionNote(cfg)}.`;
+  return days;
+}
+
+// monthlyTotals[month][year] = total mm for that month/year (null if data missing)
+// yearMonthly[year][month]   = same data, transposed for the per-year chart
+function buildMonthly(days) {
+  const monthlyTotals = Array.from({length: 12}, () => ({}));
+  const yearMonthly   = {};
+  const byYear = {};
+  for (const row of days) {
+    const year = parseInt(row.date.slice(0, 4));
+    const month = parseInt(row.date.slice(5, 7)) - 1;
+    if (!byYear[year]) byYear[year] = { sums: Array(12).fill(0), counts: Array(12).fill(0) };
+    if (row.precip !== null) {
+      byYear[year].sums[month]   += row.precip;
+      byYear[year].counts[month] += 1;
     }
+  }
+  for (const [year, { sums, counts }] of Object.entries(byYear)) {
     yearMonthly[year] = [];
     for (let m = 0; m < 12; m++) {
-      // null only if no days at all had data for this month
-      const val = monthCounts[m] > 0 ? +monthSums[m].toFixed(1) : null;
+      const val = counts[m] > 0 ? +sums[m].toFixed(1) : null;
       monthlyTotals[m][year] = val;
       yearMonthly[year][m]   = val;
     }
   }
-
-  const loadedYears = Object.keys(yearMonthly).map(Number);
-  const range = loadedYears.length ? ` (${Math.min(...loadedYears)}–${Math.max(...loadedYears)})` : '';
-  document.getElementById('status').textContent = `Loaded ${loaded} years of data${range}${stationCompositionNote(cfg)}.`;
   return { monthlyTotals, yearMonthly };
+}
+
+async function fillGapsFromNearby(days, cfg) {
+  const fallbackIds = cfg.fillFrom || [];
+  if (!fallbackIds.length || !days.length) return { days, filledCount: 0, bySource: {} };
+  const startYear = parseInt(days[0].date.slice(0, 4));
+  const endYear = parseInt(days[days.length - 1].date.slice(0, 4));
+  const years = Array.from({length: endYear - startYear + 1}, (_, i) => startYear + i);
+  const sourceRows = {};
+  for (const id of fallbackIds) {
+    const texts = await Promise.all(years.map(year =>
+      fetch(`data/weather-${id}-${year}.csv`).then(r => r.ok ? r.text() : null).catch(() => null)
+    ));
+    const byDate = new Map();
+    for (const text of texts) {
+      if (!text) continue;
+      for (const row of parseCSV(text)) byDate.set(row.date, row);
+    }
+    sourceRows[id] = byDate;
+  }
+  const bySource = {};
+  let filledCount = 0;
+  const filled = days.map(day => {
+    if (day.precip !== null) return day;
+    for (const id of fallbackIds) {
+      const src = sourceRows[id].get(day.date);
+      if (!src || src.precip === null) continue;
+      filledCount++;
+      bySource[id] = (bySource[id] || 0) + 1;
+      return { ...day, precip: src.precip };
+    }
+    return day;
+  });
+  return { days: filled, filledCount, bySource };
 }
 
 function stats(values) {
@@ -216,41 +279,25 @@ function stats(values) {
   document.getElementById('endYear').textContent = endYear;
   YEARS = Array.from({length: endYear - cfg.startYear + 1}, (_, i) => cfg.startYear + i);
 
-  const { monthlyTotals, yearMonthly } = await loadAll(cfg);
-
-  // ── Chart 1: climatological average ──────────────────────────────────────
-  const monthStats = monthlyTotals.map(yearMap => stats(Object.values(yearMap)));
-  const means  = monthStats.map(({mean}) => mean !== null ? +mean.toFixed(1) : null);
-  const upper1 = monthStats.map(({mean, std}) => mean !== null ? +(mean + std).toFixed(1) : null);
-  const lower1 = monthStats.map(({mean, std}) => mean !== null ? +Math.max(0, mean - std).toFixed(1) : null);
-
-  new Chart(document.getElementById('monthlyAvgChart'), {
-    type: 'bar',
-    data: {
-      labels: MONTH_NAMES,
-      datasets: [
-        { label: 'Mean (mm)', data: means,  backgroundColor: 'rgba(91,122,74,0.75)', borderColor: 'rgba(91,122,74,1)', borderWidth: 1, order: 2 },
-        { label: '+1σ', data: upper1, type: 'line', borderColor: 'rgba(91,122,74,0.5)', backgroundColor: 'transparent', borderWidth: 1.5, borderDash: [4,3], pointRadius: 3, pointStyle: 'dash', order: 1 },
-        { label: '−1σ', data: lower1, type: 'line', borderColor: 'rgba(91,122,74,0.5)', backgroundColor: 'transparent', borderWidth: 1.5, borderDash: [4,3], pointRadius: 3, pointStyle: 'dash', order: 1 },
-      ]
-    },
-    options: {
-      responsive: true,
-      interaction: { mode: 'index', intersect: false },
-      scales: { y: { title: { display: true, text: 'mm' }, beginAtZero: true } }
+  // Load ONI once (doesn't depend on gap-filling)
+  let oniByKey = {};
+  try {
+    const oniText = await fetch('data/oni.csv').then(r => r.ok ? r.text() : null);
+    if (oniText) {
+      const lines = oniText.split(/\r?\n/).filter(l => l.trim());
+      const hdr = lines[0].split(',').map(h => h.trim());
+      const yi = hdr.indexOf('year'), qi = hdr.indexOf('quarter'), oi = hdr.indexOf('oni');
+      for (const line of lines.slice(1)) {
+        const cols = line.split(',');
+        const key = `Q${cols[qi]?.trim()} ${cols[yi]?.trim()}`;
+        const v = parseFloat(cols[oi]);
+        if (isFinite(v)) oniByKey[key] = v;
+      }
     }
-  });
+  } catch (_) {}
 
-  // ── Chart 2: per-year monthly totals (5 years at a time) ─────────────────
-  // Reference datasets (σ bands) appended to every render
-  const refDatasets = [
-    { label: 'Mean',  data: means,  type: 'line', borderColor: 'rgba(26,35,48,0.35)', backgroundColor: 'transparent', borderWidth: 1.5, borderDash: [6,4], pointRadius: 0, order: 10 },
-    { label: '+1σ',  data: upper1, type: 'line', borderColor: 'rgba(26,35,48,0.2)',  backgroundColor: 'transparent', borderWidth: 1,   borderDash: [4,3], pointRadius: 0, order: 10 },
-    { label: '−1σ',  data: lower1, type: 'line', borderColor: 'rgba(26,35,48,0.2)',  backgroundColor: 'transparent', borderWidth: 1,   borderDash: [4,3], pointRadius: 0, order: 10 },
-  ];
-
-  // Default to most-recent chunk
-  let chunkStart = Math.max(0, YEARS.length - CHUNK_SIZE);
+  let monthlyAvgChart = null, yearlyChart = null, tsChart = null;
+  let yearMonthly = {}, chunkStart = Math.max(0, YEARS.length - CHUNK_SIZE);
 
   function yearDatasets(start) {
     return YEARS.slice(start, start + CHUNK_SIZE).map((year, i) => ({
@@ -266,23 +313,11 @@ function stats(values) {
     }));
   }
 
-  const yearlyChart = new Chart(document.getElementById('yearlyChart'), {
-    type: 'line',
-    data: { labels: MONTH_NAMES, datasets: [...yearDatasets(chunkStart), ...refDatasets] },
-    options: {
-      responsive: true,
-      interaction: { mode: 'index', intersect: false },
-      plugins: { legend: { labels: { filter: item => item.datasetIndex < CHUNK_SIZE } } },
-      scales: { y: { title: { display: true, text: 'mm' }, beginAtZero: true } }
-    }
-  });
-
   function renderDebugTable(chunkYears) {
     const el = document.getElementById('debugTable');
     const tbl = document.createElement('table');
     tbl.style.cssText = 'border-collapse:collapse;font-family:"Helvetica Neue",Arial,sans-serif;font-size:0.78rem;width:100%';
 
-    // Header row
     const thead = tbl.createTHead();
     const hrow  = thead.insertRow();
     ['Month', ...chunkYears].forEach((h, i) => {
@@ -293,7 +328,6 @@ function stats(values) {
       hrow.appendChild(th);
     });
 
-    // Data rows
     const tbody = tbl.createTBody();
     MONTH_NAMES.forEach((name, m) => {
       const row = tbody.insertRow();
@@ -313,10 +347,11 @@ function stats(values) {
     el.appendChild(tbl);
   }
 
+  let currentRefDatasets = [];
   function updateChunk(newStart) {
     chunkStart = Math.max(0, Math.min(newStart, YEARS.length - CHUNK_SIZE));
     const chunkYears = YEARS.slice(chunkStart, chunkStart + CHUNK_SIZE);
-    yearlyChart.data.datasets = [...yearDatasets(chunkStart), ...refDatasets];
+    yearlyChart.data.datasets = [...yearDatasets(chunkStart), ...currentRefDatasets];
     yearlyChart.update();
 
     document.getElementById('chunkLabel').textContent =
@@ -326,154 +361,9 @@ function stats(values) {
 
     renderDebugTable(chunkYears);
   }
-
   document.getElementById('chunkPrev').addEventListener('click', () => updateChunk(chunkStart - CHUNK_SIZE));
   document.getElementById('chunkNext').addEventListener('click', () => updateChunk(chunkStart + CHUNK_SIZE));
 
-  updateChunk(chunkStart); // initialise label and button states
-
-  // ── Chart 3: full time series · quarterly totals + 3-quarter avg + ONI ──
-  const tsQLabels = [];
-  const tsQuarterly = [];
-  for (const year of YEARS) {
-    for (let q = 0; q < 4; q++) {
-      const vals = [0, 1, 2].map(o => yearMonthly[year]?.[q * 3 + o] ?? null);
-      const valid = vals.filter(v => v !== null);
-      tsQLabels.push(`Q${q + 1} ${year}`);
-      tsQuarterly.push(valid.length > 0 ? +valid.reduce((a, b) => a + b, 0).toFixed(1) : null);
-    }
-  }
-
-  const tsQ3avg = tsQuarterly.map((_, i) => {
-    if (i === 0 || i === tsQuarterly.length - 1) return null;
-    const a = tsQuarterly[i - 1], b = tsQuarterly[i], c = tsQuarterly[i + 1];
-    return (a !== null && b !== null && c !== null) ? +((a + b + c) / 3).toFixed(1) : null;
-  });
-
-  // Longer-term trend: 11-year (44-quarter) centered average of the
-  // quarterly totals, same centered-rolling-average convention used for
-  // annual series elsewhere on the site (e.g. the 11-yr average on the
-  // extreme-precipitation and trends pages), just scaled from years to
-  // quarters. Needs at least half the window (22 of 44 quarters) present.
-  const tsLongAvg = tsQuarterly.map((_, i) => {
-    const window = tsQuarterly.slice(Math.max(0, i - 22), i + 22).filter(v => v !== null);
-    return window.length >= 22 ? +(window.reduce((a, b) => a + b, 0) / window.length).toFixed(1) : null;
-  });
-
-  // Load ONI and align to tsQLabels
-  let oniByKey = {};
-  try {
-    const oniText = await fetch('data/oni.csv').then(r => r.ok ? r.text() : null);
-    if (oniText) {
-      const lines = oniText.split(/\r?\n/).filter(l => l.trim());
-      const hdr = lines[0].split(',').map(h => h.trim());
-      const yi = hdr.indexOf('year'), qi = hdr.indexOf('quarter'), oi = hdr.indexOf('oni');
-      for (const line of lines.slice(1)) {
-        const cols = line.split(',');
-        const key = `Q${cols[qi]?.trim()} ${cols[yi]?.trim()}`;
-        const v = parseFloat(cols[oi]);
-        if (isFinite(v)) oniByKey[key] = v;
-      }
-    }
-  } catch (_) {}
-
-  const tsONI = tsQLabels.map(lbl => oniByKey[lbl] ?? null);
-  const hasONI = tsONI.some(v => v !== null);
-
-  const datasets = [
-    {
-      label: 'Quarterly total (mm)',
-      data: tsQuarterly,
-      backgroundColor: 'rgba(91,122,74,0.35)',
-      borderColor: 'transparent',
-      borderWidth: 0,
-      yAxisID: 'y',
-      order: 3,
-    },
-    {
-      label: '3-quarter average (mm)',
-      data: tsQ3avg,
-      type: 'line',
-      borderColor: 'rgba(47,111,143,1)',
-      backgroundColor: 'transparent',
-      borderWidth: 2,
-      pointRadius: 0,
-      tension: 0.3,
-      yAxisID: 'y',
-      order: 2,
-    },
-    {
-      label: '11-yr average (mm)',
-      data: tsLongAvg,
-      type: 'line',
-      borderColor: 'rgba(26,35,48,0.85)',
-      backgroundColor: 'transparent',
-      borderWidth: 2.5,
-      pointRadius: 0,
-      tension: 0.3,
-      spanGaps: true,
-      yAxisID: 'y',
-      order: 1,
-    },
-  ];
-
-  if (hasONI) {
-    datasets.push({
-      label: 'ONI (°C)',
-      data: tsONI,
-      type: 'line',
-      borderWidth: 1.5,
-      pointRadius: 0,
-      tension: 0.3,
-      yAxisID: 'yONI',
-      order: 0,
-      hidden: true,
-      segment: {
-        borderColor: ctx => {
-          const v = ctx.p1.parsed.y;
-          if (v >=  0.5) return 'rgba(192,83,62,0.85)';
-          if (v <= -0.5) return 'rgba(47,111,143,0.85)';
-          return 'rgba(160,160,160,0.6)';
-        },
-      },
-    });
-  }
-
-  const tsChart = new Chart(document.getElementById('timeSeriesChart'), {
-    type: 'bar',
-    data: { labels: tsQLabels, datasets },
-    options: {
-      responsive: true,
-      animation: false,
-      interaction: { mode: 'index', intersect: false },
-      scales: {
-        x: {
-          ticks: {
-            maxRotation: 0,
-            autoSkip: false,
-            callback: (_, i) => {
-              const lbl = tsQLabels[i];
-              if (!lbl?.startsWith('Q1')) return '';
-              const year = parseInt(lbl.slice(3));
-              return year % 10 === 0 ? String(year) : '';
-            },
-          }
-        },
-        y: { title: { display: true, text: 'mm' }, beginAtZero: true },
-        ...(hasONI ? {
-          yONI: {
-            position: 'right',
-            title: { display: true, text: 'ONI (°C)' },
-            min: -3, max: 3,
-            grid: { drawOnChartArea: false },
-            ticks: { callback: v => v.toFixed(1) },
-          }
-        } : {}),
-      }
-    }
-  });
-
-  // Toggle buttons — dataset indices: 0=quarterly bars, 1=3q avg, 2=11yr avg, 3=ONI
   function wireToggle(btnId, datasetIdx) {
     const btn = document.getElementById(btnId);
     btn.addEventListener('click', () => {
@@ -483,11 +373,214 @@ function stats(values) {
       btn.dataset.active = nowVisible ? 'true' : 'false';
     });
   }
-  wireToggle('toggle3qAvg', 1);
-  wireToggle('toggleLongAvg', 2);
-  if (hasONI) {
-    document.getElementById('toggleONI').style.display = '';
-    wireToggle('toggleONI', 3);
+  let togglesWired = false;
+
+  function renderAll(days) {
+    let monthlyTotals;
+    ({ monthlyTotals, yearMonthly } = buildMonthly(days));
+
+    // ── Chart 1: climatological average ────────────────────────────────────
+    const monthStats = monthlyTotals.map(yearMap => stats(Object.values(yearMap)));
+    const means  = monthStats.map(({mean}) => mean !== null ? +mean.toFixed(1) : null);
+    const upper1 = monthStats.map(({mean, std}) => mean !== null ? +(mean + std).toFixed(1) : null);
+    const lower1 = monthStats.map(({mean, std}) => mean !== null ? +Math.max(0, mean - std).toFixed(1) : null);
+
+    if (monthlyAvgChart) monthlyAvgChart.destroy();
+    monthlyAvgChart = new Chart(document.getElementById('monthlyAvgChart'), {
+      type: 'bar',
+      data: {
+        labels: MONTH_NAMES,
+        datasets: [
+          { label: 'Mean (mm)', data: means,  backgroundColor: 'rgba(91,122,74,0.75)', borderColor: 'rgba(91,122,74,1)', borderWidth: 1, order: 2 },
+          { label: '+1σ', data: upper1, type: 'line', borderColor: 'rgba(91,122,74,0.5)', backgroundColor: 'transparent', borderWidth: 1.5, borderDash: [4,3], pointRadius: 3, pointStyle: 'dash', order: 1 },
+          { label: '−1σ', data: lower1, type: 'line', borderColor: 'rgba(91,122,74,0.5)', backgroundColor: 'transparent', borderWidth: 1.5, borderDash: [4,3], pointRadius: 3, pointStyle: 'dash', order: 1 },
+        ]
+      },
+      options: {
+        responsive: true,
+        interaction: { mode: 'index', intersect: false },
+        scales: { y: { title: { display: true, text: 'mm' }, beginAtZero: true } }
+      }
+    });
+
+    // ── Chart 2: per-year monthly totals (5 years at a time) ───────────────
+    currentRefDatasets = [
+      { label: 'Mean',  data: means,  type: 'line', borderColor: 'rgba(26,35,48,0.35)', backgroundColor: 'transparent', borderWidth: 1.5, borderDash: [6,4], pointRadius: 0, order: 10 },
+      { label: '+1σ',  data: upper1, type: 'line', borderColor: 'rgba(26,35,48,0.2)',  backgroundColor: 'transparent', borderWidth: 1,   borderDash: [4,3], pointRadius: 0, order: 10 },
+      { label: '−1σ',  data: lower1, type: 'line', borderColor: 'rgba(26,35,48,0.2)',  backgroundColor: 'transparent', borderWidth: 1,   borderDash: [4,3], pointRadius: 0, order: 10 },
+    ];
+    chunkStart = Math.max(0, Math.min(chunkStart, YEARS.length - CHUNK_SIZE));
+
+    if (yearlyChart) yearlyChart.destroy();
+    yearlyChart = new Chart(document.getElementById('yearlyChart'), {
+      type: 'line',
+      data: { labels: MONTH_NAMES, datasets: [...yearDatasets(chunkStart), ...currentRefDatasets] },
+      options: {
+        responsive: true,
+        interaction: { mode: 'index', intersect: false },
+        plugins: { legend: { labels: { filter: item => item.datasetIndex < CHUNK_SIZE } } },
+        scales: { y: { title: { display: true, text: 'mm' }, beginAtZero: true } }
+      }
+    });
+    updateChunk(chunkStart);
+
+    // ── Chart 3: full time series · quarterly totals + 3-quarter avg + ONI ─
+    const tsQLabels = [];
+    const tsQuarterly = [];
+    for (const year of YEARS) {
+      for (let q = 0; q < 4; q++) {
+        const vals = [0, 1, 2].map(o => yearMonthly[year]?.[q * 3 + o] ?? null);
+        const valid = vals.filter(v => v !== null);
+        tsQLabels.push(`Q${q + 1} ${year}`);
+        tsQuarterly.push(valid.length > 0 ? +valid.reduce((a, b) => a + b, 0).toFixed(1) : null);
+      }
+    }
+
+    const tsQ3avg = tsQuarterly.map((_, i) => {
+      if (i === 0 || i === tsQuarterly.length - 1) return null;
+      const a = tsQuarterly[i - 1], b = tsQuarterly[i], c = tsQuarterly[i + 1];
+      return (a !== null && b !== null && c !== null) ? +((a + b + c) / 3).toFixed(1) : null;
+    });
+
+    const tsLongAvg = tsQuarterly.map((_, i) => {
+      const window = tsQuarterly.slice(Math.max(0, i - 22), i + 22).filter(v => v !== null);
+      return window.length >= 22 ? +(window.reduce((a, b) => a + b, 0) / window.length).toFixed(1) : null;
+    });
+
+    const tsONI = tsQLabels.map(lbl => oniByKey[lbl] ?? null);
+    const hasONI = tsONI.some(v => v !== null);
+
+    const datasets = [
+      {
+        label: 'Quarterly total (mm)',
+        data: tsQuarterly,
+        backgroundColor: 'rgba(91,122,74,0.35)',
+        borderColor: 'transparent',
+        borderWidth: 0,
+        yAxisID: 'y',
+        order: 3,
+      },
+      {
+        label: '3-quarter average (mm)',
+        data: tsQ3avg,
+        type: 'line',
+        borderColor: 'rgba(47,111,143,1)',
+        backgroundColor: 'transparent',
+        borderWidth: 2,
+        pointRadius: 0,
+        tension: 0.3,
+        yAxisID: 'y',
+        order: 2,
+      },
+      {
+        label: '11-yr average (mm)',
+        data: tsLongAvg,
+        type: 'line',
+        borderColor: 'rgba(26,35,48,0.85)',
+        backgroundColor: 'transparent',
+        borderWidth: 2.5,
+        pointRadius: 0,
+        tension: 0.3,
+        spanGaps: true,
+        yAxisID: 'y',
+        order: 1,
+      },
+    ];
+
+    if (hasONI) {
+      datasets.push({
+        label: 'ONI (°C)',
+        data: tsONI,
+        type: 'line',
+        borderWidth: 1.5,
+        pointRadius: 0,
+        tension: 0.3,
+        yAxisID: 'yONI',
+        order: 0,
+        hidden: true,
+        segment: {
+          borderColor: ctx => {
+            const v = ctx.p1.parsed.y;
+            if (v >=  0.5) return 'rgba(192,83,62,0.85)';
+            if (v <= -0.5) return 'rgba(47,111,143,0.85)';
+            return 'rgba(160,160,160,0.6)';
+          },
+        },
+      });
+    }
+
+    if (tsChart) tsChart.destroy();
+    tsChart = new Chart(document.getElementById('timeSeriesChart'), {
+      type: 'bar',
+      data: { labels: tsQLabels, datasets },
+      options: {
+        responsive: true,
+        animation: false,
+        interaction: { mode: 'index', intersect: false },
+        scales: {
+          x: {
+            ticks: {
+              maxRotation: 0,
+              autoSkip: false,
+              callback: (_, i) => {
+                const lbl = tsQLabels[i];
+                if (!lbl?.startsWith('Q1')) return '';
+                const year = parseInt(lbl.slice(3));
+                return year % 10 === 0 ? String(year) : '';
+              },
+            }
+          },
+          y: { title: { display: true, text: 'mm' }, beginAtZero: true },
+          ...(hasONI ? {
+            yONI: {
+              position: 'right',
+              title: { display: true, text: 'ONI (°C)' },
+              min: -3, max: 3,
+              grid: { drawOnChartArea: false },
+              ticks: { callback: v => v.toFixed(1) },
+            }
+          } : {}),
+        }
+      }
+    });
+
+    // Toggle buttons — dataset indices: 0=quarterly bars, 1=3q avg, 2=11yr avg, 3=ONI
+    if (!togglesWired) {
+      togglesWired = true;
+      wireToggle('toggle3qAvg', 1);
+      wireToggle('toggleLongAvg', 2);
+      if (hasONI) wireToggle('toggleONI', 3);
+    }
+    document.getElementById('toggleONI').style.display = hasONI ? '' : 'none';
+  }
+
+  const rawDays = await loadAll(cfg);
+  renderAll(rawDays);
+
+  const fillToggle = document.getElementById('fillGapsToggle');
+  const fillNote = document.getElementById('fillGapsNote');
+  if (cfg.fillFrom && cfg.fillFrom.length && !cfg.virtual) {
+    fillToggle.disabled = false;
+    fillNote.textContent = `Nearby station available to fill precip gaps: ${cfg.fillFrom.join(', ')}.`;
+    fillToggle.addEventListener('change', async () => {
+      fillToggle.disabled = true;
+      let sourceDays = rawDays;
+      if (fillToggle.checked) {
+        document.getElementById('status').textContent = 'Loading nearby-station data…';
+        const result = await fillGapsFromNearby(rawDays, cfg);
+        sourceDays = result.days;
+        const bySourceText = Object.entries(result.bySource).map(([id, n]) => `${n} from station ${id}`).join(', ');
+        fillNote.textContent = result.filledCount
+          ? `Gap-filling ON: ${result.filledCount} day(s) filled (${bySourceText}).`
+          : 'Gap-filling ON: no gaps found to fill.';
+      } else {
+        fillNote.textContent = `Nearby station available to fill precip gaps: ${cfg.fillFrom.join(', ')}.`;
+      }
+      renderAll(sourceDays);
+      fillToggle.disabled = false;
+    });
+  } else {
+    fillNote.textContent = 'No nearby station curated for gap-filling at this location.';
   }
 })();
 </script>

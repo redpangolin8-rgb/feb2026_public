@@ -45,6 +45,10 @@
     font-family: inherit; padding: 6px 8px; border: 1px solid var(--line);
     border-radius: 3px; font-size: 0.9rem; min-width: 160px;
   }
+  .chart-note {
+    font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.82rem;
+    color: #666; margin: -4px 0 12px;
+  }
   .status {
     font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.85rem;
     color: #777; margin: 4px 0 18px; min-height: 1.2em;
@@ -120,7 +124,15 @@
       <label for="varSelect">Variable</label>
       <select id="varSelect"></select>
     </div>
+    <div class="field">
+      <label for="fillGapsToggle">Gap-filling</label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:0.9rem;font-family:inherit;font-weight:normal;text-transform:none;letter-spacing:normal;color:inherit;padding:6px 0;">
+        <input type="checkbox" id="fillGapsToggle" disabled>
+        Fill gaps from nearby station
+      </label>
+    </div>
   </div>
+  <p class="chart-note" id="fillGapsNote" style="margin:-12px 0 20px"></p>
 
   <div class="status" id="status">Loading data…</div>
 
@@ -216,7 +228,9 @@ function parseCSV(text) {
   return rows;
 }
 
-// monthly[varKey][year][month] = aggregated value or undefined
+// Loads the chronological daily rows only; buildMonthly() derives the
+// per-month aggregates afterward so gap-filling (which patches the daily
+// rows) can be applied in between.
 async function loadAll(cfg) {
   const endYear = new Date().getFullYear();
   const years = Array.from({length: endYear - cfg.startYear + 1}, (_, i) => cfg.startYear + i);
@@ -225,22 +239,12 @@ async function loadAll(cfg) {
     fetch(weatherDataURL(cfg, year)).then(r => r.ok ? r.text() : null).catch(() => null)
   ));
 
-  const acc = {};  // acc[year][month] = per-variable {sum, n}
-  const days = []; // chronological daily rows, for the trailing-weeks periods
+  const days = [];
   let loaded = 0;
   for (const text of texts) {
     if (!text) continue;
     loaded++;
     for (const row of parseCSV(text)) {
-      const y = parseInt(row.date.slice(0, 4));
-      const m = parseInt(row.date.slice(5, 7)) - 1;
-      if (!acc[y]) acc[y] = {};
-      if (!acc[y][m]) acc[y][m] = { tmean: [0,0], tmax: [0,0], tmin: [0,0], precip: [0,0] };
-      const cell = acc[y][m];
-      if (row.mean   !== null) { cell.tmean[0]  += row.mean;   cell.tmean[1]++;  }
-      if (row.max    !== null) { cell.tmax[0]   += row.max;    cell.tmax[1]++;   }
-      if (row.min    !== null) { cell.tmin[0]   += row.min;    cell.tmin[1]++;   }
-      if (row.precip !== null) { cell.precip[0] += row.precip; cell.precip[1]++; }
       days.push({
         d: row.date, t: Date.parse(row.date + 'T00:00:00Z') / 86400000,
         mean: row.mean, max: row.max, min: row.min, precip: row.precip,
@@ -255,6 +259,27 @@ async function loadAll(cfg) {
   while (end >= 0 && days[end].mean === null && days[end].max === null &&
          days[end].min === null && days[end].precip === null) end--;
   days.length = end + 1;
+
+  const loadedYears = new Set(days.map(d => parseInt(d.d.slice(0, 4))));
+  const range = loadedYears.size ? ` (${Math.min(...loadedYears)}–${Math.max(...loadedYears)})` : '';
+  document.getElementById('status').textContent = `Loaded ${loaded} years of data${range}${stationCompositionNote(cfg)}.`;
+  return { days, years };
+}
+
+// monthly[varKey][year][month] = aggregated value or undefined
+function buildMonthly(days) {
+  const acc = {};  // acc[year][month] = per-variable {sum, n}
+  for (const day of days) {
+    const y = parseInt(day.d.slice(0, 4));
+    const m = parseInt(day.d.slice(5, 7)) - 1;
+    if (!acc[y]) acc[y] = {};
+    if (!acc[y][m]) acc[y][m] = { tmean: [0,0], tmax: [0,0], tmin: [0,0], precip: [0,0] };
+    const cell = acc[y][m];
+    if (day.mean   !== null) { cell.tmean[0]  += day.mean;   cell.tmean[1]++;  }
+    if (day.max    !== null) { cell.tmax[0]   += day.max;    cell.tmax[1]++;   }
+    if (day.min    !== null) { cell.tmin[0]   += day.min;    cell.tmin[1]++;   }
+    if (day.precip !== null) { cell.precip[0] += day.precip; cell.precip[1]++; }
+  }
 
   const monthly = { tmean: {}, tmax: {}, tmin: {}, precip: {} };
   for (const [y, months] of Object.entries(acc)) {
@@ -273,11 +298,47 @@ async function loadAll(cfg) {
       }
     }
   }
+  return monthly;
+}
 
-  const loadedYears = Object.keys(acc).map(Number);
-  const range = loadedYears.length ? ` (${Math.min(...loadedYears)}–${Math.max(...loadedYears)})` : '';
-  document.getElementById('status').textContent = `Loaded ${loaded} years of data${range}${stationCompositionNote(cfg)}.`;
-  return { monthly, years, days };
+async function fillGapsFromNearby(days, cfg) {
+  const fallbackIds = cfg.fillFrom || [];
+  if (!fallbackIds.length || !days.length) return { days, filledCount: 0, bySource: {} };
+  const startYear = parseInt(days[0].d.slice(0, 4));
+  const endYear = parseInt(days[days.length - 1].d.slice(0, 4));
+  const years = Array.from({length: endYear - startYear + 1}, (_, i) => startYear + i);
+  const sourceRows = {};
+  for (const id of fallbackIds) {
+    const texts = await Promise.all(years.map(year =>
+      fetch(`data/weather-${id}-${year}.csv`).then(r => r.ok ? r.text() : null).catch(() => null)
+    ));
+    const byDate = new Map();
+    for (const text of texts) {
+      if (!text) continue;
+      for (const row of parseCSV(text)) byDate.set(row.date, row);
+    }
+    sourceRows[id] = byDate;
+  }
+  const bySource = {};
+  let filledCount = 0;
+  const filled = days.map(day => {
+    if (day.max !== null && day.min !== null && day.mean !== null && day.precip !== null) return day;
+    for (const id of fallbackIds) {
+      const src = sourceRows[id].get(day.d);
+      if (!src) continue;
+      const patch = {};
+      if (day.max    === null && src.max    !== null) patch.max    = src.max;
+      if (day.min    === null && src.min    !== null) patch.min    = src.min;
+      if (day.mean   === null && src.mean   !== null) patch.mean   = src.mean;
+      if (day.precip === null && src.precip !== null) patch.precip = src.precip;
+      if (Object.keys(patch).length === 0) continue;
+      filledCount++;
+      bySource[id] = (bySource[id] || 0) + 1;
+      return { ...day, ...patch };
+    }
+    return day;
+  });
+  return { days: filled, filledCount, bySource };
 }
 
 // { year: value } for one variable over one period, only complete periods.
@@ -525,12 +586,41 @@ function render(monthly, years, varKey, periodKey, days) {
   }
   varSel.value = 'tmean';
 
-  const { monthly, years, days } = await loadAll(cfg);
+  const { days: rawDays, years } = await loadAll(cfg);
+  let monthly = buildMonthly(rawDays);
+  let activeDays = rawDays;
 
-  const rerender = () => render(monthly, years, varSel.value, periodSel.value, days);
+  const rerender = () => render(monthly, years, varSel.value, periodSel.value, activeDays);
   periodSel.addEventListener('change', rerender);
   varSel.addEventListener('change', rerender);
   rerender();
+
+  const fillToggle = document.getElementById('fillGapsToggle');
+  const fillNote = document.getElementById('fillGapsNote');
+  if (cfg.fillFrom && cfg.fillFrom.length && !cfg.virtual) {
+    fillToggle.disabled = false;
+    fillNote.textContent = `Nearby station available to fill gaps: ${cfg.fillFrom.join(', ')}.`;
+    fillToggle.addEventListener('change', async () => {
+      fillToggle.disabled = true;
+      activeDays = rawDays;
+      if (fillToggle.checked) {
+        document.getElementById('status').textContent = 'Loading nearby-station data…';
+        const result = await fillGapsFromNearby(rawDays, cfg);
+        activeDays = result.days;
+        const bySourceText = Object.entries(result.bySource).map(([id, n]) => `${n} from station ${id}`).join(', ');
+        fillNote.textContent = result.filledCount
+          ? `Gap-filling ON: ${result.filledCount} day(s) filled (${bySourceText}). This can shift rankings and anomalies above.`
+          : 'Gap-filling ON: no gaps found to fill.';
+      } else {
+        fillNote.textContent = `Nearby station available to fill gaps: ${cfg.fillFrom.join(', ')}.`;
+      }
+      monthly = buildMonthly(activeDays);
+      rerender();
+      fillToggle.disabled = false;
+    });
+  } else {
+    fillNote.textContent = 'No nearby station curated for gap-filling at this location.';
+  }
 })();
 </script>
 </body>

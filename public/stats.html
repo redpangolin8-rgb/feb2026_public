@@ -33,6 +33,18 @@
     border: 1px solid var(--ink); padding: 3px 10px; border-radius: 2px;
   }
   main { max-width: 1000px; margin: 0 auto; padding: 24px; }
+  .controls {
+    display: flex; flex-wrap: wrap; gap: 16px; align-items: end;
+    background: #fff; border: 1px solid var(--line); padding: 16px;
+    border-radius: 4px; margin-bottom: 20px;
+    font-family: 'Helvetica Neue', Arial, sans-serif;
+  }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: #666; }
+  .chart-note {
+    font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.82rem;
+    color: #666; margin: -4px 0 12px;
+  }
   .status {
     font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.85rem;
     color: #777; margin: 4px 0 18px; min-height: 1.2em;
@@ -70,6 +82,17 @@
 </header>
 
 <main>
+  <div class="controls">
+    <div class="field">
+      <label for="fillGapsToggle">Gap-filling</label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:0.9rem;font-family:inherit;font-weight:normal;text-transform:none;letter-spacing:normal;color:inherit;padding:6px 0;">
+        <input type="checkbox" id="fillGapsToggle" disabled>
+        Fill gaps from nearby stations
+      </label>
+    </div>
+  </div>
+  <p class="chart-note" id="fillGapsNote" style="margin:-12px 0 20px"></p>
+
   <div class="status" id="status">Loading data…</div>
 
   <div class="chart-card">
@@ -158,7 +181,7 @@ async function loadAll(cfg) {
     return fetch(weatherDataURL(cfg, year))
       .then(r => r.ok ? r.text() : null).catch(() => null);
   }));
-  const byMMDD = {};
+  const days = [];
   let loaded = 0;
   const loadedYears = [];
   for (let i = 0; i < texts.length; i++) {
@@ -167,16 +190,82 @@ async function loadAll(cfg) {
     loaded++;
     loadedYears.push(years[i]);
     for (const row of parseCSV(text)) {
-      const key = row.date.slice(5);
-      if (!byMMDD[key]) byMMDD[key] = { max: [], min: [], precip: [] };
-      if (row.max    !== null) byMMDD[key].max.push(row.max);
-      if (row.min    !== null) byMMDD[key].min.push(row.min);
-      if (row.precip !== null) byMMDD[key].precip.push(row.precip);
+      days.push({
+        d: row.date, t: Date.parse(row.date + 'T00:00:00Z') / 86400000,
+        max: row.max, min: row.min, precip: row.precip,
+      });
     }
   }
+  days.sort((a, b) => a.t - b.t);
   const range = loadedYears.length ? ` (${Math.min(...loadedYears)}–${Math.max(...loadedYears)})` : '';
   document.getElementById('status').textContent = `Loaded ${loaded} years of data${range}${stationCompositionNote(cfg)}.`;
+  return days;
+}
+
+// Pools every day's value by calendar day (MM-DD) across all loaded years --
+// the climatology/record calculations don't care which year a value is
+// from, so this is the only place date information is actually dropped.
+function buildByMMDD(days) {
+  const byMMDD = {};
+  for (const day of days) {
+    const key = day.d.slice(5);
+    if (!byMMDD[key]) byMMDD[key] = { max: [], min: [], precip: [] };
+    if (day.max    !== null) byMMDD[key].max.push(day.max);
+    if (day.min    !== null) byMMDD[key].min.push(day.min);
+    if (day.precip !== null) byMMDD[key].precip.push(day.precip);
+  }
   return byMMDD;
+}
+
+// Fetches each of cfg.fillFrom's raw station CSVs across the same date
+// range as `days`, then returns a copy of `days` where a null max/min/
+// precip is replaced by the first fallback station (in fillFrom order)
+// that has a real value for that exact date -- values that already exist
+// are never touched. Filled days are tagged with filledVars ({max: id,
+// min: id, precip: id}, only the variables actually filled). Returns the
+// original array unchanged if cfg has no fillFrom.
+async function fillGapsFromNearby(days, cfg) {
+  const fallbackIds = cfg.fillFrom || [];
+  if (!fallbackIds.length || !days.length) return { days, filledCount: 0, bySource: {} };
+
+  const startYear = parseInt(days[0].d.slice(0, 4));
+  const endYear = parseInt(days[days.length - 1].d.slice(0, 4));
+  const years = Array.from({length: endYear - startYear + 1}, (_, i) => startYear + i);
+
+  const sourceRows = {};
+  for (const id of fallbackIds) {
+    const texts = await Promise.all(years.map(year =>
+      fetch(`data/weather-${id}-${year}.csv`).then(r => r.ok ? r.text() : null).catch(() => null)
+    ));
+    const byDate = new Map();
+    for (const text of texts) {
+      if (!text) continue;
+      for (const row of parseCSV(text)) byDate.set(row.date, row);
+    }
+    sourceRows[id] = byDate;
+  }
+
+  const bySource = {};
+  let filledCount = 0;
+  const filled = days.map(day => {
+    if (day.max !== null && day.min !== null && day.precip !== null) return day;
+    for (const id of fallbackIds) {
+      const src = sourceRows[id].get(day.d);
+      if (!src) continue;
+      const patch = {};
+      const filledVars = { ...day.filledVars };
+      if (day.max    === null && src.max    !== null) { patch.max    = src.max;    filledVars.max    = id; }
+      if (day.min    === null && src.min    !== null) { patch.min    = src.min;    filledVars.min    = id; }
+      if (day.precip === null && src.precip !== null) { patch.precip = src.precip; filledVars.precip = id; }
+      if (Object.keys(patch).length === 0) continue;
+      filledCount++;
+      bySource[id] = (bySource[id] || 0) + 1;
+      return { ...day, ...patch, filledVars };
+    }
+    return day;
+  });
+
+  return { days: filled, filledCount, bySource };
 }
 
 function stats(values) {
@@ -329,8 +418,43 @@ function renderAll(byMMDD) {
   document.getElementById('stationTag').textContent = `${cfg.name} · ${stationLabel(cfg)}`;
   document.title = `${cfg.name} — Climate Statistics`;
 
-  const byMMDD = await loadAll(cfg);
-  renderAll(byMMDD);
+  const rawDays = await loadAll(cfg);
+  renderAll(buildByMMDD(rawDays));
+
+  // Gap-filling toggle: only enabled where stations.json curates a
+  // fillFrom list of nearby stations for this location. Off by default --
+  // fetches and merges fallback station data only when switched on, then
+  // rebuilds byMMDD (and so every climatology/record calculation) from
+  // the merged days, since a filled-in day is pooled into the record-high/
+  // record-low and mean/std calculations exactly as if it were the
+  // primary station's own reading.
+  const fillToggle = document.getElementById('fillGapsToggle');
+  const fillNote = document.getElementById('fillGapsNote');
+  if (cfg.fillFrom && cfg.fillFrom.length && !cfg.virtual) {
+    fillToggle.disabled = false;
+    fillNote.textContent =
+      `Nearby stations available to fill gaps: ${cfg.fillFrom.join(', ')}.`;
+    fillToggle.addEventListener('change', async () => {
+      fillToggle.disabled = true;
+      let sourceDays = rawDays;
+      if (fillToggle.checked) {
+        document.getElementById('status').textContent = 'Loading nearby-station data…';
+        const result = await fillGapsFromNearby(rawDays, cfg);
+        sourceDays = result.days;
+        const bySourceText = Object.entries(result.bySource)
+          .map(([id, n]) => `${n} from station ${id}`).join(', ');
+        fillNote.textContent = result.filledCount
+          ? `Gap-filling ON: ${result.filledCount} day(s) filled (${bySourceText}). This can shift record highs/lows and the mean±σ bands above.`
+          : 'Gap-filling ON: no gaps found to fill.';
+      } else {
+        fillNote.textContent = `Nearby stations available to fill gaps: ${cfg.fillFrom.join(', ')}.`;
+      }
+      renderAll(buildByMMDD(sourceDays));
+      fillToggle.disabled = false;
+    });
+  } else {
+    fillNote.textContent = 'No nearby stations curated for gap-filling at this location.';
+  }
 })();
 </script>
 </body>
