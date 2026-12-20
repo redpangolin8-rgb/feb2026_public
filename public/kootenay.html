@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Kootenay Pass — Snow &amp; Weather Dashboard</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+  :root {
+    --ink: #1a2330;
+    --paper: #f6f4ee;
+    --line: #d8d2c4;
+    --accent: #e8a23c;
+    --temp-max: #c0533e;
+    --temp-min: #2f6f8f;
+    --snow: #5b7a4a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: 'Georgia', 'Times New Roman', serif;
+    background: var(--paper);
+    color: var(--ink);
+  }
+  header { padding: 28px 24px 18px; border-bottom: 2px solid var(--ink); }
+  header h1 { margin: 0; font-size: 1.8rem; letter-spacing: 0.02em; }
+  header p { margin: 6px 0 0; font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.85rem; color: #555; }
+  header nav { margin-top: 10px; font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.8rem; }
+  header nav a { color: var(--ink); margin-right: 16px; }
+  main { max-width: 1000px; margin: 0 auto; padding: 24px; }
+  .status {
+    font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.85rem;
+    color: #777; margin: 4px 0 18px; min-height: 1.2em;
+  }
+  .status.error { color: #a83e3e; }
+  .refresh-row {
+    display: flex; align-items: center; gap: 12px; margin-bottom: 18px;
+    font-family: 'Helvetica Neue', Arial, sans-serif;
+  }
+  .refresh-row button {
+    font-family: inherit; background: var(--ink); color: #fff; border: none;
+    padding: 7px 16px; border-radius: 3px; cursor: pointer; font-size: 0.85rem;
+  }
+  .refresh-row button:disabled { opacity: 0.5; cursor: default; }
+  .conditions-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 16px; margin-bottom: 24px;
+  }
+  .condition-card {
+    background: #fff; border: 1px solid var(--line); border-radius: 4px; padding: 18px 20px;
+  }
+  .condition-card h2 {
+    font-size: 1rem; margin: 0 0 2px;
+    font-family: 'Helvetica Neue', Arial, sans-serif;
+  }
+  .condition-card .elev {
+    font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.75rem; color: #888;
+    text-transform: uppercase; letter-spacing: 0.06em;
+  }
+  .condition-card .asof {
+    font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.75rem; color: #999;
+    margin: 4px 0 14px;
+  }
+  .stat-row {
+    display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px 16px;
+    font-family: 'Helvetica Neue', Arial, sans-serif;
+  }
+  .stat { }
+  .stat .label { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; color: #888; }
+  .stat .value { font-size: 1.15rem; font-weight: 600; margin-top: 2px; }
+  .stat .value .unit { font-size: 0.7rem; font-weight: 400; color: #888; margin-left: 2px; }
+  .chart-card {
+    background: #fff; border: 1px solid var(--line);
+    border-radius: 4px; padding: 16px; margin-bottom: 20px;
+  }
+  .chart-card h2 {
+    font-size: 1rem; margin: 0 0 12px;
+    font-family: 'Helvetica Neue', Arial, sans-serif;
+    text-transform: uppercase; letter-spacing: 0.08em; color: #555;
+  }
+  footer {
+    max-width: 1000px; margin: 0 auto; padding: 0 24px 40px;
+    font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.78rem;
+    color: #999; border-top: 1px solid var(--line); padding-top: 20px; line-height: 1.6;
+  }
+  footer a { color: inherit; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Kootenay Pass — Snow &amp; Weather Dashboard</h1>
+  <p>Live hourly conditions from two highway weather stations on Highway 3, BC — fetched directly from Avalanche Canada's public API each time this page loads.</p>
+  <nav>
+    <a href="index.html">← Home</a>
+  </nav>
+</header>
+
+<main>
+  <div class="refresh-row">
+    <button id="refreshBtn">Refresh now</button>
+    <span class="status" id="status">Loading…</span>
+  </div>
+
+  <div class="conditions-grid" id="conditionsGrid"></div>
+
+  <div class="chart-card">
+    <h2>Snow depth &amp; new snow · Kootenay Pass · last 7 days</h2>
+    <canvas id="snowChart" height="220"></canvas>
+  </div>
+
+  <div class="chart-card">
+    <h2>Air temperature · last 7 days</h2>
+    <canvas id="tempChart" height="220"></canvas>
+  </div>
+
+  <div class="chart-card">
+    <h2>Wind speed · last 7 days</h2>
+    <canvas id="windChart" height="220"></canvas>
+  </div>
+</main>
+
+<footer>
+  Data: <a href="https://avalanche.ca" target="_blank" rel="noopener noreferrer">Avalanche Canada</a> public weather-station API,
+  stations operated by the BC Ministry of Transportation &amp; Infrastructure
+  (Kootenay Pass, 1780 m · Stagleap, 2140 m, ~3.5 km away on higher ridge terrain).
+  Fetched live in your browser on each page load/refresh — nothing here is stored or archived by this site.
+  <br>
+  <strong>Snow depth, not snow water equivalent:</strong> <code>snowHeight</code>/<code>newSnow</code> are physical
+  depth in cm. Neither station reports SWE — there is no snow-pillow instrumentation at this location.
+  Stagleap reports only temperature, wind and humidity (no snow or precipitation sensors), consistent with an
+  exposed ridge-top site instrumented for wind-loading rather than depth.
+</footer>
+
+<script>
+const API_BASE = 'https://weather.prod.avalanche.ca';
+const STATIONS = [
+  { id: 41, name: 'Kootenay Pass', elevation: 1780 },
+  { id: 42, name: 'Stagleap',      elevation: 2140 },
+];
+const TZ = 'America/Vancouver';
+
+let snowChart = null, tempChart = null, windChart = null;
+
+async function fetchMeasurements(id) {
+  const resp = await fetch(`${API_BASE}/stations/${id}/measurements`);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status} for station ${id}`);
+  const rows = await resp.json();
+  return rows
+    .map(r => ({ ...r, _t: new Date(r.measurementDateTime).getTime() }))
+    .sort((a, b) => a._t - b._t);
+}
+
+function lastKnown(rows, field) {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (rows[i][field] !== undefined && rows[i][field] !== null) {
+      return { value: rows[i][field], dt: rows[i].measurementDateTime };
+    }
+  }
+  return null;
+}
+
+function fmtTime(iso) {
+  return new Date(iso).toLocaleString('en-CA', {
+    timeZone: TZ, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+  });
+}
+
+function fmtLabel(iso) {
+  return new Date(iso).toLocaleString('en-CA', {
+    timeZone: TZ, month: 'short', day: 'numeric', hour: 'numeric',
+  });
+}
+
+function statHTML(label, value, unit) {
+  if (value === null || value === undefined) return '';
+  return `<div class="stat"><div class="label">${label}</div>` +
+    `<div class="value">${value}<span class="unit">${unit}</span></div></div>`;
+}
+
+function renderConditions(byStation) {
+  const grid = document.getElementById('conditionsGrid');
+  grid.textContent = '';
+  for (const s of STATIONS) {
+    const rows = byStation[s.id];
+    const card = document.createElement('div');
+    card.className = 'condition-card';
+    if (!rows || !rows.length) {
+      card.innerHTML = `<h2>${s.name}</h2><div class="elev">${s.elevation} m</div>` +
+        `<p style="font-family:'Helvetica Neue',Arial,sans-serif;font-size:0.85rem;color:#999;">No data.</p>`;
+      grid.appendChild(card);
+      continue;
+    }
+    const latest = rows[rows.length - 1];
+    const depth = lastKnown(rows, 'snowHeight');
+    const newSnow24 = rows.slice(-24).reduce((sum, r) => sum + (r.newSnow || 0), 0);
+    const precip24 = rows.slice(-24).reduce((sum, r) => sum + (r.hourlyPrecip || 0), 0);
+
+    const stats = [
+      statHTML('Air temp', latest.airTempAvg, '°C'),
+      statHTML('Wind', latest.windSpeedAvg !== undefined ? `${latest.windSpeedAvg} ${latest.windDirCompass || ''}`.trim() : null, 'km/h'),
+      statHTML('Humidity', latest.relativeHumidity, '%'),
+      depth ? statHTML('Snow depth', depth.value, 'cm') : '',
+      s.id === 41 ? statHTML('New snow (24h)', +newSnow24.toFixed(1), 'cm') : '',
+      s.id === 41 ? statHTML('Precip (24h)', +precip24.toFixed(1), 'mm') : '',
+    ].join('');
+
+    card.innerHTML = `
+      <h2>${s.name}</h2>
+      <div class="elev">${s.elevation} m</div>
+      <div class="asof">As of ${fmtTime(latest.measurementDateTime)}${depth && depth.dt !== latest.measurementDateTime ? ` (depth last reported ${fmtTime(depth.dt)})` : ''}</div>
+      <div class="stat-row">${stats}</div>
+    `;
+    grid.appendChild(card);
+  }
+}
+
+function renderCharts(byStation) {
+  const kp = byStation[41] || [];
+  const stg = byStation[42] || [];
+  const labels = kp.length ? kp.map(r => fmtLabel(r.measurementDateTime)) : stg.map(r => fmtLabel(r.measurementDateTime));
+
+  if (snowChart) snowChart.destroy();
+  snowChart = new Chart(document.getElementById('snowChart'), {
+    type: 'bar',
+    data: {
+      labels,
+      datasets: [
+        {
+          label: 'Snow depth (cm)', type: 'line',
+          data: kp.map(r => r.snowHeight ?? null),
+          borderColor: 'rgba(91,122,74,1)', backgroundColor: 'transparent',
+          borderWidth: 2, pointRadius: 0, tension: 0.2, spanGaps: true, yAxisID: 'y',
+        },
+        {
+          label: 'New snow (cm/hr)',
+          data: kp.map(r => r.newSnow ?? 0),
+          backgroundColor: 'rgba(47,111,143,0.5)', borderWidth: 0, yAxisID: 'y1',
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      interaction: { mode: 'index', intersect: false },
+      scales: {
+        x: { ticks: { maxRotation: 45, autoSkip: true, maxTicksLimit: 16 } },
+        y: { position: 'left', title: { display: true, text: 'Total depth (cm)' } },
+        y1: { position: 'right', title: { display: true, text: 'New snow (cm)' }, grid: { drawOnChartArea: false }, beginAtZero: true },
+      },
+    },
+  });
+
+  if (tempChart) tempChart.destroy();
+  tempChart = new Chart(document.getElementById('tempChart'), {
+    type: 'line',
+    data: {
+      labels,
+      datasets: [
+        { label: 'Kootenay Pass (°C)', data: kp.map(r => r.airTempAvg ?? null), borderColor: 'rgba(192,83,62,1)', backgroundColor: 'transparent', borderWidth: 2, pointRadius: 0, tension: 0.2, spanGaps: true },
+        { label: 'Stagleap (°C)', data: stg.map(r => r.airTempAvg ?? null), borderColor: 'rgba(26,35,48,0.7)', backgroundColor: 'transparent', borderWidth: 2, pointRadius: 0, tension: 0.2, spanGaps: true, borderDash: [5,3] },
+      ],
+    },
+    options: {
+      responsive: true,
+      interaction: { mode: 'index', intersect: false },
+      scales: {
+        x: { ticks: { maxRotation: 45, autoSkip: true, maxTicksLimit: 16 } },
+        y: { title: { display: true, text: '°C' } },
+      },
+    },
+  });
+
+  if (windChart) windChart.destroy();
+  windChart = new Chart(document.getElementById('windChart'), {
+    type: 'line',
+    data: {
+      labels,
+      datasets: [
+        { label: 'Kootenay Pass (km/h)', data: kp.map(r => r.windSpeedAvg ?? null), borderColor: 'rgba(192,83,62,1)', backgroundColor: 'transparent', borderWidth: 2, pointRadius: 0, tension: 0.2, spanGaps: true },
+        { label: 'Stagleap (km/h)', data: stg.map(r => r.windSpeedAvg ?? null), borderColor: 'rgba(26,35,48,0.7)', backgroundColor: 'transparent', borderWidth: 2, pointRadius: 0, tension: 0.2, spanGaps: true, borderDash: [5,3] },
+      ],
+    },
+    options: {
+      responsive: true,
+      interaction: { mode: 'index', intersect: false },
+      scales: {
+        x: { ticks: { maxRotation: 45, autoSkip: true, maxTicksLimit: 16 } },
+        y: { title: { display: true, text: 'km/h' }, beginAtZero: true },
+      },
+    },
+  });
+}
+
+async function loadAll() {
+  const status = document.getElementById('status');
+  const btn = document.getElementById('refreshBtn');
+  btn.disabled = true;
+  status.classList.remove('error');
+  status.textContent = 'Loading live data from Avalanche Canada…';
+  try {
+    const results = await Promise.all(STATIONS.map(s => fetchMeasurements(s.id)));
+    const byStation = {};
+    STATIONS.forEach((s, i) => { byStation[s.id] = results[i]; });
+    renderConditions(byStation);
+    renderCharts(byStation);
+    status.textContent = `Loaded. Last refreshed ${new Date().toLocaleTimeString('en-CA', { timeZone: TZ })} (Pacific time).`;
+  } catch (err) {
+    status.classList.add('error');
+    status.textContent = `Couldn't load live data (${err.message}). This can happen if your browser or network blocks the request — ` +
+      `try opening https://weather.prod.avalanche.ca/stations/41/measurements directly to check.`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+document.getElementById('refreshBtn').addEventListener('click', loadAll);
+loadAll();
+setInterval(loadAll, 15 * 60 * 1000);
+</script>
+</body>
+</html>
