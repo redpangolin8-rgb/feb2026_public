@@ -118,18 +118,31 @@
     <h2>Wind speed · last 7 days</h2>
     <canvas id="windChart" height="220"></canvas>
   </div>
+
+  <div class="chart-card">
+    <h2>Season archive · Kootenay Pass</h2>
+    <p class="status" id="archiveStatus">Loading archive…</p>
+    <canvas id="seasonChart" height="260"></canvas>
+  </div>
 </main>
 
 <footer>
   Data: <a href="https://avalanche.ca" target="_blank" rel="noopener noreferrer">Avalanche Canada</a> public weather-station API,
   stations operated by the BC Ministry of Transportation &amp; Infrastructure
   (Kootenay Pass, 1780 m · Stagleap, 2140 m, ~3.5 km away on higher ridge terrain).
-  Fetched live in your browser on each page load/refresh — nothing here is stored or archived by this site.
+  Fetched live in your browser on each page load/refresh for the charts above — nothing from those is stored
+  or archived by this site.
   <br>
   <strong>Snow depth, not snow water equivalent:</strong> <code>snowHeight</code>/<code>newSnow</code> are physical
   depth in cm. Neither station reports SWE — there is no snow-pillow instrumentation at this location.
   Stagleap reports only temperature, wind and humidity (no snow or precipitation sensors), consistent with an
   exposed ridge-top site instrumented for wind-loading rather than depth.
+  <br>
+  <strong>Season archive:</strong> the API itself only serves up to 31 days per request, so the chart above it is
+  built from our own daily snapshot, aggregated to local (Pacific) calendar days and committed by a scheduled
+  job once a day — unlike the live charts, it won't reflect anything from today until tomorrow's run.
+  Daily precipitation totals can occasionally show tiny negative values (sensor noise in the underlying
+  hourly readings); treat those as effectively zero rather than real negative precipitation.
 </footer>
 
 <script>
@@ -313,8 +326,78 @@ async function loadAll() {
   }
 }
 
+function parseDailyCSV(text) {
+  const lines = text.split(/\r?\n/).filter(l => l.trim().length);
+  const header = lines[0].split(',');
+  const rows = [];
+  for (let i = 1; i < lines.length; i++) {
+    const cols = lines[i].split(',');
+    const row = {};
+    header.forEach((h, idx) => {
+      const raw = cols[idx];
+      row[h] = (raw === undefined || raw === '') ? null : (h === 'date' ? raw : parseFloat(raw));
+    });
+    rows.push(row);
+  }
+  return rows;
+}
+
+let seasonChart = null;
+
+async function loadSeasonChart() {
+  const status = document.getElementById('archiveStatus');
+  try {
+    const resp = await fetch('data/kootenay-41-daily.csv');
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const rows = parseDailyCSV(await resp.text());
+    if (!rows.length) throw new Error('No archived days yet.');
+
+    const labels = rows.map(r => {
+      const [y, m, d] = r.date.split('-').map(Number);
+      return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-CA', { month: 'short', day: 'numeric' });
+    });
+
+    if (seasonChart) seasonChart.destroy();
+    seasonChart = new Chart(document.getElementById('seasonChart'), {
+      type: 'bar',
+      data: {
+        labels,
+        datasets: [
+          {
+            label: 'Total snow depth (cm)', type: 'line',
+            data: rows.map(r => r.depthEnd_cm),
+            borderColor: 'rgba(91,122,74,1)', backgroundColor: 'transparent',
+            borderWidth: 2, pointRadius: 0, tension: 0.2, spanGaps: true, yAxisID: 'y', order: 1,
+          },
+          {
+            label: 'New snow that day (cm)',
+            data: rows.map(r => r.newSnow_cm),
+            backgroundColor: 'rgba(47,111,143,0.55)', borderWidth: 0, yAxisID: 'y1', order: 2,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        interaction: { mode: 'index', intersect: false },
+        scales: {
+          x: { ticks: { maxRotation: 45, autoSkip: true, maxTicksLimit: 20 } },
+          y: { position: 'left', title: { display: true, text: 'Total depth (cm)' }, beginAtZero: true },
+          y1: { position: 'right', title: { display: true, text: 'New snow (cm/day)' }, grid: { drawOnChartArea: false }, beginAtZero: true },
+        },
+      },
+    });
+
+    const first = rows[0].date, last = rows[rows.length - 1].date;
+    status.textContent = `${rows.length} day(s) archived, ${first} to ${last}. Built up daily by a scheduled fetch — independent of the live charts above.`;
+  } catch (err) {
+    status.classList.add('error');
+    status.textContent = `Couldn't load the season archive (${err.message}).`;
+  }
+}
+
 document.getElementById('refreshBtn').addEventListener('click', loadAll);
 loadAll();
+loadSeasonChart();
 setInterval(loadAll, 15 * 60 * 1000);
 </script>
 </body>
