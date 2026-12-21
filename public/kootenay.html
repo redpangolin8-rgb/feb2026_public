@@ -344,13 +344,17 @@ function parseDailyCSV(text) {
 
 let seasonChart = null;
 
+const SEASON_START = '2026-09-01';
+
 async function loadSeasonChart() {
   const status = document.getElementById('archiveStatus');
   try {
     const resp = await fetch('data/kootenay-41-daily.csv');
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const rows = parseDailyCSV(await resp.text());
-    if (!rows.length) throw new Error('No archived days yet.');
+    const allRows = parseDailyCSV(await resp.text());
+    if (!allRows.length) throw new Error('No archived days yet.');
+    const rows = allRows.filter(r => r.date >= SEASON_START);
+    if (!rows.length) throw new Error('No archived days on or after the season start date.');
 
     const labels = rows.map(r => {
       const [y, m, d] = r.date.split('-').map(Number);
@@ -388,7 +392,8 @@ async function loadSeasonChart() {
     });
 
     const first = rows[0].date, last = rows[rows.length - 1].date;
-    status.textContent = `${rows.length} day(s) archived, ${first} to ${last}. Built up daily by a scheduled fetch — independent of the live charts above.`;
+    status.textContent = `${rows.length} day(s) shown, ${first} to ${last}. Built up daily by a scheduled fetch — independent of the live charts above. ` +
+      `Note: the snow-depth sensor didn't report at all for most of September (blank, not zero), so the depth/new-snow lines will show a gap until readings resume around Sep 28, even though precipitation was recorded through that stretch.`;
   } catch (err) {
     status.classList.add('error');
     status.textContent = `Couldn't load the season archive (${err.message}).`;
