@@ -161,9 +161,16 @@
   1929 alike — has never once included a discharge (flow) figure, only water level. The discharge chart only appears if
   that ever changes.
   <br>
-  <strong>Validated daily record:</strong> the level chart below comes from ECCC's <code>hydrometric-daily-mean</code>
-  collection — the QA'd historical record, fetched and committed by a scheduled weekly job. It lags well behind the live
-  feed (often by a year or more), since each day's value has to be validated first.
+  <strong>Validated daily record:</strong> the blue line in the level chart below comes from ECCC's
+  <code>hydrometric-daily-mean</code> collection — the QA'd historical record, fetched and committed by a scheduled
+  weekly job. It lags well behind the live feed (often by a year or more), since each day's value has to be validated
+  first.
+  <br>
+  <strong>Live/preliminary bridge:</strong> the orange dashed line picks up where validation leaves off — it's a daily
+  mean of whatever <code>hydrometric-realtime</code> still has on hand for that stretch, fetched directly in your
+  browser, unvalidated. The real-time feed's retention is what it is (documented as ~30 days); if it doesn't reach back
+  far enough to meet the validated line, that remaining stretch is a genuine gap in what ECCC publishes anywhere, not a
+  bug in this page — the status line above the chart says so explicitly when it happens.
   <br>
   <strong>Flood stage:</strong> 6.5 m is the commonly cited flood stage for Fredericton (per City of Fredericton/NB EMO
   River Watch reporting), shown as a reference line on the level chart. This page just compares the raw number to that
@@ -187,17 +194,34 @@ function fmtTimeLST(dtLst) {
 
 async function fetchRealtime(days) {
   const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+  return fetchRealtimeRange(since);
+}
+
+// Paginates through hydrometric-realtime from `sinceISO` through now, using
+// the response's own "next" link. Used both by the live widget (a short,
+// fixed lookback) and by the archive overlay (an open-ended lookback
+// starting exactly where the validated record leaves off, so we discover
+// empirically how far back the real-time feed actually still has data --
+// its documented ~30-day retention isn't a query parameter we control).
+async function fetchRealtimeRange(sinceISO) {
   const params = new URLSearchParams({
     STATION_NUMBER: STATION,
     f: 'json',
     limit: '10000',
     sortby: 'DATETIME',
-    datetime: `${since}/..`,
+    datetime: `${sinceISO}/..`,
   });
-  const resp = await fetch(`${API_BASE}/collections/hydrometric-realtime/items?${params}`);
-  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-  const data = await resp.json();
-  return (data.features || []).map(f => f.properties).sort((a, b) => new Date(a.DATETIME) - new Date(b.DATETIME));
+  let url = `${API_BASE}/collections/hydrometric-realtime/items?${params}`;
+  let rows = [];
+  for (let page = 0; page < 20 && url; page++) {
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    rows = rows.concat((data.features || []).map(f => f.properties));
+    const next = (data.links || []).find(l => l.rel === 'next');
+    url = next ? next.href : null;
+  }
+  return rows.sort((a, b) => new Date(a.DATETIME) - new Date(b.DATETIME));
 }
 
 function statHTML(label, value, unit) {
@@ -328,6 +352,30 @@ function recentWindow(rows, years, anchorDate) {
 }
 
 let archiveRows = null;
+let liveOverlayRows = [];
+let liveOverlayError = null;
+
+// Groups real-time readings (already carrying a local-time DATETIME_LST)
+// into one mean-level-per-local-day row, so they can sit on the same daily
+// x-axis as the validated archive.
+function aggregateLiveDaily(rows) {
+  const byDate = {};
+  for (const r of rows) {
+    if (r.LEVEL === null || r.LEVEL === undefined) continue;
+    const date = r.DATETIME_LST.slice(0, 10);
+    (byDate[date] = byDate[date] || []).push(r.LEVEL);
+  }
+  return Object.keys(byDate).sort().map(date => ({
+    date,
+    level_m: byDate[date].reduce((a, b) => a + b, 0) / byDate[date].length,
+  }));
+}
+
+function daysBetween(dateStr1, dateStr2) {
+  const [y1, m1, d1] = dateStr1.split('-').map(Number);
+  const [y2, m2, d2] = dateStr2.split('-').map(Number);
+  return Math.round((Date.UTC(y2, m2 - 1, d2) - Date.UTC(y1, m1 - 1, d1)) / 86400000);
+}
 
 function renderArchiveCharts() {
   if (!archiveRows) return;
@@ -348,7 +396,9 @@ function renderArchiveCharts() {
   const anchorDate = lastValidLevelRow ? lastValidLevelRow.date : allRows[allRows.length - 1].date;
 
   const recent = recentWindow(allRows, years, anchorDate);
-  const labels = recent.map(r => dateLabel(r.date));
+  const overlay = liveOverlayRows.filter(r => r.date > anchorDate);
+  const combined = recent.concat(overlay);
+  const labels = combined.map(r => dateLabel(r.date));
   const rangeLabel = years === 'all' ? 'the full record' : `the last ${years} year${years === 1 ? '' : 's'} of validated data`;
 
   if (levelChart) levelChart.destroy();
@@ -358,14 +408,20 @@ function renderArchiveCharts() {
       labels,
       datasets: [
         {
-          label: 'Water level (m)',
-          data: recent.map(r => r.level_m),
+          label: 'Water level (m), validated',
+          data: recent.map(r => r.level_m).concat(overlay.map(() => null)),
           borderColor: 'rgba(47,111,143,1)', backgroundColor: 'transparent',
           borderWidth: 1.5, pointRadius: 0, tension: 0.1, spanGaps: true,
         },
         {
+          label: 'Water level (m), live/preliminary',
+          data: recent.map(() => null).concat(overlay.map(r => r.level_m)),
+          borderColor: 'rgba(232,162,60,1)', backgroundColor: 'transparent',
+          borderWidth: 1.5, borderDash: [3, 2], pointRadius: 0, tension: 0.1, spanGaps: true,
+        },
+        {
           label: 'Flood stage (6.5 m)',
-          data: recent.map(() => FLOOD_STAGE_M),
+          data: combined.map(() => FLOOD_STAGE_M),
           borderColor: 'rgba(168,62,62,0.6)', backgroundColor: 'transparent',
           borderWidth: 1.5, borderDash: [6, 4], pointRadius: 0,
         },
@@ -391,7 +447,7 @@ function renderArchiveCharts() {
         datasets: [
           {
             label: 'Discharge (m³/s)',
-            data: recent.map(r => r.discharge_m3s),
+            data: recent.map(r => r.discharge_m3s).concat(overlay.map(() => null)),
             borderColor: 'rgba(91,122,74,1)', backgroundColor: 'transparent',
             borderWidth: 1.5, pointRadius: 0, tension: 0.1, spanGaps: true,
           },
@@ -412,8 +468,20 @@ function renderArchiveCharts() {
 
   const first = allRows[0].date;
   const maxLevelText = maxLevelRow ? ` Record high in this archive: ${maxLevelRow.level_m.toFixed(2)} m on ${maxLevelRow.date}.` : '';
+  let overlayText;
+  if (overlay.length) {
+    const gapDays = daysBetween(anchorDate, overlay[0].date) - 1;
+    const gapText = gapDays > 0
+      ? ` There's still a ${gapDays}-day gap (${anchorDate} to ${overlay[0].date}) that neither the validated archive nor the real-time feed's retention covers.`
+      : '';
+    overlayText = ` Orange: ${overlay.length} day(s) of live/preliminary daily-mean readings bridging forward to ${overlay[overlay.length - 1].date}, not yet validated.${gapText}`;
+  } else if (liveOverlayError) {
+    overlayText = ` Couldn't fetch live readings to bridge forward from ${anchorDate} (${liveOverlayError}).`;
+  } else {
+    overlayText = ` The real-time feed had no readings reaching back to ${anchorDate} -- its retention doesn't go back that far, so no bridge is shown.`;
+  }
   levelStatus.classList.remove('error');
-  levelStatus.textContent = `Full validated record: ${first} to ${anchorDate} (${allRows.length} days tracked, last validated reading ${anchorDate}). Showing ${rangeLabel}.${maxLevelText}`;
+  levelStatus.textContent = `Full validated record: ${first} to ${anchorDate} (${allRows.length} days tracked, last validated reading ${anchorDate}). Showing ${rangeLabel}.${maxLevelText}${overlayText}`;
 
   dischargeStatus.classList.remove('error');
   if (hasDischarge) {
@@ -433,6 +501,19 @@ async function loadArchive() {
     const allRows = parseDailyCSV(await resp.text());
     if (!allRows.length) throw new Error('No archived days yet.');
     archiveRows = allRows;
+
+    const lastValidLevelRow = [...allRows].reverse().find(r => r.level_m !== null);
+    const anchorDate = lastValidLevelRow ? lastValidLevelRow.date : allRows[allRows.length - 1].date;
+    try {
+      const sinceISO = new Date(anchorDate + 'T00:00:00Z').toISOString();
+      const rawOverlay = await fetchRealtimeRange(sinceISO);
+      liveOverlayRows = aggregateLiveDaily(rawOverlay).filter(r => r.date > anchorDate);
+      liveOverlayError = null;
+    } catch (overlayErr) {
+      liveOverlayRows = [];
+      liveOverlayError = overlayErr.message;
+    }
+
     renderArchiveCharts();
   } catch (err) {
     levelStatus.classList.add('error');
