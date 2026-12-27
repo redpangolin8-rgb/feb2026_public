@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Saint John River at Fredericton — Water Level Dashboard</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+  :root {
+    --ink: #1a2330;
+    --paper: #f6f4ee;
+    --line: #d8d2c4;
+    --accent: #e8a23c;
+    --level: #2f6f8f;
+    --discharge: #5b7a4a;
+    --flood: #a83e3e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: 'Georgia', 'Times New Roman', serif;
+    background: var(--paper);
+    color: var(--ink);
+  }
+  header { padding: 28px 24px 18px; border-bottom: 2px solid var(--ink); }
+  header h1 { margin: 0; font-size: 1.8rem; letter-spacing: 0.02em; }
+  header p { margin: 6px 0 0; font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.85rem; color: #555; }
+  header nav { margin-top: 10px; font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.8rem; }
+  header nav a { color: var(--ink); margin-right: 16px; }
+  main { max-width: 1000px; margin: 0 auto; padding: 24px; }
+  .status {
+    font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.85rem;
+    color: #777; margin: 4px 0 18px; min-height: 1.2em;
+  }
+  .status.error { color: #a83e3e; }
+  .refresh-row {
+    display: flex; align-items: center; gap: 12px; margin-bottom: 18px;
+    font-family: 'Helvetica Neue', Arial, sans-serif;
+  }
+  .refresh-row button {
+    font-family: inherit; background: var(--ink); color: #fff; border: none;
+    padding: 7px 16px; border-radius: 3px; cursor: pointer; font-size: 0.85rem;
+  }
+  .refresh-row button:disabled { opacity: 0.5; cursor: default; }
+  .conditions-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 16px; margin-bottom: 24px;
+  }
+  .condition-card {
+    background: #fff; border: 1px solid var(--line); border-radius: 4px; padding: 18px 20px;
+  }
+  .condition-card h2 {
+    font-size: 1rem; margin: 0 0 2px;
+    font-family: 'Helvetica Neue', Arial, sans-serif;
+  }
+  .condition-card .sub {
+    font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.75rem; color: #888;
+    text-transform: uppercase; letter-spacing: 0.06em;
+  }
+  .condition-card .asof {
+    font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.75rem; color: #999;
+    margin: 4px 0 14px;
+  }
+  .stat-row {
+    display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px 16px;
+    font-family: 'Helvetica Neue', Arial, sans-serif;
+  }
+  .stat .label { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; color: #888; }
+  .stat .value { font-size: 1.15rem; font-weight: 600; margin-top: 2px; }
+  .stat .value .unit { font-size: 0.7rem; font-weight: 400; color: #888; margin-left: 2px; }
+  .chart-card {
+    background: #fff; border: 1px solid var(--line);
+    border-radius: 4px; padding: 16px; margin-bottom: 20px;
+  }
+  .chart-card h2 {
+    font-size: 1rem; margin: 0 0 12px;
+    font-family: 'Helvetica Neue', Arial, sans-serif;
+    text-transform: uppercase; letter-spacing: 0.08em; color: #555;
+  }
+  footer {
+    max-width: 1000px; margin: 0 auto; padding: 0 24px 40px;
+    font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.78rem;
+    color: #999; border-top: 1px solid var(--line); padding-top: 20px; line-height: 1.6;
+  }
+  footer a { color: inherit; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Saint John River at Fredericton — Water Level Dashboard</h1>
+  <p>Live and historical water level/discharge from Environment Canada's hydrometric gauge 01AK003 — fetched directly from ECCC's public API.</p>
+  <nav>
+    <a href="index.html">← Home</a>
+  </nav>
+</header>
+
+<main>
+  <div class="refresh-row">
+    <button id="refreshBtn">Refresh now</button>
+    <span class="status" id="status">Loading…</span>
+  </div>
+
+  <div class="conditions-grid" id="conditionsGrid"></div>
+
+  <div class="chart-card">
+    <h2>Water level · last 14 days</h2>
+    <canvas id="liveChart" height="220"></canvas>
+  </div>
+
+  <div class="chart-card">
+    <h2>Water level · validated daily record</h2>
+    <p class="status" id="levelArchiveStatus">Loading archive…</p>
+    <canvas id="levelChart" height="260"></canvas>
+  </div>
+
+  <div class="chart-card">
+    <h2>Discharge (flow) · validated daily record</h2>
+    <p class="status" id="dischargeArchiveStatus">Loading archive…</p>
+    <canvas id="dischargeChart" height="260"></canvas>
+  </div>
+</main>
+
+<footer>
+  Data: <a href="https://api.weather.gc.ca/collections/hydrometric-realtime" target="_blank" rel="noopener noreferrer">Environment and Climate Change Canada</a>'s
+  hydrometric OGC API, station 01AK003 (Saint John River at Fredericton, NB), operated with the New Brunswick Department
+  of Environment and Local Government. The live chart above is fetched directly in your browser each time this page
+  loads/refreshes from the <code>hydrometric-realtime</code> collection (last ~30 days, 5–15 min resolution, provisional
+  — <strong>level only</strong>, discharge isn't computed in real time for this station).
+  <br>
+  <strong>Validated daily record:</strong> the two charts below it come from ECCC's <code>hydrometric-daily-mean</code>
+  collection — the QA'd historical record (level and discharge both), fetched and committed by a scheduled weekly job.
+  It lags behind the live feed, often by weeks, since each day's value has to be validated first.
+  <br>
+  <strong>Flood stage:</strong> 6.5 m is the commonly cited flood stage for Fredericton (per City of Fredericton/NB EMO
+  River Watch reporting), shown as a reference line on the level chart. This page just compares the raw number to that
+  figure — it is not an official flood forecast or advisory; for that, see
+  <a href="https://www.gnb.ca/riverwatch" target="_blank" rel="noopener noreferrer">NB River Watch</a>.
+</footer>
+
+<script>
+const API_BASE = 'https://api.weather.gc.ca';
+const STATION = '01AK003';
+const FLOOD_STAGE_M = 6.5;
+
+let liveChart = null, levelChart = null, dischargeChart = null;
+
+function fmtTimeLST(dtLst) {
+  // DATETIME_LST already carries the correct local offset, e.g. 2026-12-27T13:00:00-04:00
+  return new Date(dtLst).toLocaleString('en-CA', {
+    month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+  });
+}
+
+async function fetchRealtime() {
+  const since = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
+  const params = new URLSearchParams({
+    STATION_NUMBER: STATION,
+    f: 'json',
+    limit: '5000',
+    sortby: 'DATETIME',
+    datetime: `${since}/..`,
+  });
+  const resp = await fetch(`${API_BASE}/collections/hydrometric-realtime/items?${params}`);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const data = await resp.json();
+  return (data.features || []).map(f => f.properties).sort((a, b) => new Date(a.DATETIME) - new Date(b.DATETIME));
+}
+
+function statHTML(label, value, unit) {
+  if (value === null || value === undefined) return '';
+  return `<div class="stat"><div class="label">${label}</div>` +
+    `<div class="value">${value}<span class="unit">${unit}</span></div></div>`;
+}
+
+function renderConditions(rows) {
+  const grid = document.getElementById('conditionsGrid');
+  grid.textContent = '';
+  const card = document.createElement('div');
+  card.className = 'condition-card';
+  if (!rows.length) {
+    card.innerHTML = `<h2>Saint John River at Fredericton</h2><p style="font-family:'Helvetica Neue',Arial,sans-serif;font-size:0.85rem;color:#999;">No live data.</p>`;
+    grid.appendChild(card);
+    return;
+  }
+  const latest = rows[rows.length - 1];
+  const level = latest.LEVEL;
+  const delta = (level !== null && level !== undefined) ? (level - FLOOD_STAGE_M) : null;
+  const deltaText = delta === null ? null
+    : (delta >= 0 ? `+${delta.toFixed(2)} m above` : `${Math.abs(delta).toFixed(2)} m below`);
+
+  const stats = [
+    statHTML('Water level', level !== null && level !== undefined ? level.toFixed(3) : null, 'm'),
+    statHTML('vs. flood stage (6.5 m)', deltaText, ''),
+  ].join('');
+
+  card.innerHTML = `
+    <h2>Saint John River at Fredericton</h2>
+    <div class="sub">Station 01AK003 · NB</div>
+    <div class="asof">As of ${fmtTimeLST(latest.DATETIME_LST)} (local)</div>
+    <div class="stat-row">${stats}</div>
+  `;
+  grid.appendChild(card);
+}
+
+function renderLiveChart(rows) {
+  const labels = rows.map(r => fmtTimeLST(r.DATETIME_LST));
+  if (liveChart) liveChart.destroy();
+  liveChart = new Chart(document.getElementById('liveChart'), {
+    type: 'line',
+    data: {
+      labels,
+      datasets: [
+        {
+          label: 'Water level (m)',
+          data: rows.map(r => r.LEVEL ?? null),
+          borderColor: 'rgba(47,111,143,1)', backgroundColor: 'transparent',
+          borderWidth: 2, pointRadius: 0, tension: 0.15, spanGaps: true,
+        },
+        {
+          label: 'Flood stage (6.5 m)',
+          data: rows.map(() => FLOOD_STAGE_M),
+          borderColor: 'rgba(168,62,62,0.6)', backgroundColor: 'transparent',
+          borderWidth: 1.5, borderDash: [6, 4], pointRadius: 0,
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      interaction: { mode: 'index', intersect: false },
+      scales: {
+        x: { ticks: { maxRotation: 45, autoSkip: true, maxTicksLimit: 16 } },
+        y: { title: { display: true, text: 'metres' } },
+      },
+    },
+  });
+}
+
+async function loadLive() {
+  const status = document.getElementById('status');
+  const btn = document.getElementById('refreshBtn');
+  btn.disabled = true;
+  status.classList.remove('error');
+  status.textContent = 'Loading live data from Environment Canada…';
+  try {
+    const rows = await fetchRealtime();
+    if (!rows.length) throw new Error('No recent readings returned.');
+    renderConditions(rows);
+    renderLiveChart(rows);
+    status.textContent = `Loaded. Last refreshed ${new Date().toLocaleTimeString('en-CA')}.`;
+  } catch (err) {
+    status.classList.add('error');
+    status.textContent = `Couldn't load live data (${err.message}). This can happen if your browser or network blocks the request — ` +
+      `try opening https://api.weather.gc.ca/collections/hydrometric-realtime/items?STATION_NUMBER=${STATION}&limit=5&f=json directly to check.`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function parseDailyCSV(text) {
+  const lines = text.split(/\r?\n/).filter(l => l.trim().length);
+  const header = lines[0].split(',');
+  const rows = [];
+  for (let i = 1; i < lines.length; i++) {
+    const cols = lines[i].split(',');
+    const row = {};
+    header.forEach((h, idx) => {
+      const raw = cols[idx];
+      row[h] = (raw === undefined || raw === '') ? null : (h === 'date' ? raw : parseFloat(raw));
+    });
+    rows.push(row);
+  }
+  return rows;
+}
+
+function dateLabel(dateStr) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-CA', { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+function recentWindow(rows, years) {
+  const cutoff = new Date();
+  cutoff.setFullYear(cutoff.getFullYear() - years);
+  const cutoffStr = cutoff.toISOString().slice(0, 10);
+  return rows.filter(r => r.date >= cutoffStr);
+}
+
+let archiveRows = null;
+
+async function loadArchive() {
+  const levelStatus = document.getElementById('levelArchiveStatus');
+  const dischargeStatus = document.getElementById('dischargeArchiveStatus');
+  try {
+    const resp = await fetch('data/river-01AK003-daily.csv');
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const allRows = parseDailyCSV(await resp.text());
+    if (!allRows.length) throw new Error('No archived days yet.');
+    archiveRows = allRows;
+
+    const maxLevelRow = allRows.reduce((a, b) => (b.level_m !== null && (a === null || b.level_m > a.level_m)) ? b : a, null);
+    const maxDischargeRow = allRows.reduce((a, b) => (b.discharge_m3s !== null && (a === null || b.discharge_m3s > a.discharge_m3s)) ? b : a, null);
+
+    const recent = recentWindow(allRows, 3);
+    const labels = recent.map(r => dateLabel(r.date));
+
+    if (levelChart) levelChart.destroy();
+    levelChart = new Chart(document.getElementById('levelChart'), {
+      type: 'line',
+      data: {
+        labels,
+        datasets: [
+          {
+            label: 'Water level (m)',
+            data: recent.map(r => r.level_m),
+            borderColor: 'rgba(47,111,143,1)', backgroundColor: 'transparent',
+            borderWidth: 1.5, pointRadius: 0, tension: 0.1, spanGaps: true,
+          },
+          {
+            label: 'Flood stage (6.5 m)',
+            data: recent.map(() => FLOOD_STAGE_M),
+            borderColor: 'rgba(168,62,62,0.6)', backgroundColor: 'transparent',
+            borderWidth: 1.5, borderDash: [6, 4], pointRadius: 0,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        interaction: { mode: 'index', intersect: false },
+        scales: {
+          x: { ticks: { maxRotation: 45, autoSkip: true, maxTicksLimit: 20 } },
+          y: { title: { display: true, text: 'metres' } },
+        },
+      },
+    });
+
+    if (dischargeChart) dischargeChart.destroy();
+    dischargeChart = new Chart(document.getElementById('dischargeChart'), {
+      type: 'line',
+      data: {
+        labels,
+        datasets: [
+          {
+            label: 'Discharge (m³/s)',
+            data: recent.map(r => r.discharge_m3s),
+            borderColor: 'rgba(91,122,74,1)', backgroundColor: 'transparent',
+            borderWidth: 1.5, pointRadius: 0, tension: 0.1, spanGaps: true,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        interaction: { mode: 'index', intersect: false },
+        scales: {
+          x: { ticks: { maxRotation: 45, autoSkip: true, maxTicksLimit: 20 } },
+          y: { title: { display: true, text: 'm³/s' }, beginAtZero: true },
+        },
+      },
+    });
+
+    const first = allRows[0].date, last = allRows[allRows.length - 1].date;
+    const maxLevelText = maxLevelRow ? ` Record high in this archive: ${maxLevelRow.level_m.toFixed(2)} m on ${maxLevelRow.date}.` : '';
+    levelStatus.textContent = `Full validated record: ${first} to ${last} (${allRows.length} days). Showing the last 3 years below.${maxLevelText}`;
+
+    const maxDischargeText = maxDischargeRow ? ` Record high in this archive: ${Math.round(maxDischargeRow.discharge_m3s).toLocaleString()} m³/s on ${maxDischargeRow.date}.` : '';
+    dischargeStatus.textContent = `Showing the last 3 years.${maxDischargeText}`;
+  } catch (err) {
+    levelStatus.classList.add('error');
+    levelStatus.textContent = `Couldn't load the validated archive (${err.message}).`;
+    dischargeStatus.classList.add('error');
+    dischargeStatus.textContent = `Couldn't load the validated archive (${err.message}).`;
+  }
+}
+
+document.getElementById('refreshBtn').addEventListener('click', loadLive);
+loadLive();
+loadArchive();
+setInterval(loadLive, 15 * 60 * 1000);
+</script>
+</body>
+</html>
