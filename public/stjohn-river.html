@@ -42,6 +42,14 @@
     padding: 7px 16px; border-radius: 3px; cursor: pointer; font-size: 0.85rem;
   }
   .refresh-row button:disabled { opacity: 0.5; cursor: default; }
+  .range-row {
+    display: flex; align-items: center; gap: 8px; margin-bottom: 10px;
+    font-family: 'Helvetica Neue', Arial, sans-serif; font-size: 0.8rem; color: #555;
+  }
+  .range-row select {
+    font-family: inherit; font-size: 0.8rem; padding: 4px 8px;
+    border: 1px solid var(--line); border-radius: 3px; background: #fff; color: var(--ink);
+  }
   .conditions-grid {
     display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
     gap: 16px; margin-bottom: 24px;
@@ -104,8 +112,30 @@
   <div class="conditions-grid" id="conditionsGrid"></div>
 
   <div class="chart-card">
-    <h2>Water level · last 14 days</h2>
+    <h2 id="liveChartTitle">Water level · last 14 days</h2>
+    <div class="range-row">
+      <label for="liveRangeSelect">Show:</label>
+      <select id="liveRangeSelect">
+        <option value="7">Last 7 days</option>
+        <option value="14" selected>Last 14 days</option>
+        <option value="30">Last 30 days</option>
+      </select>
+    </div>
     <canvas id="liveChart" height="220"></canvas>
+  </div>
+
+  <div class="chart-card">
+    <h2>Validated daily record</h2>
+    <div class="range-row">
+      <label for="archiveRangeSelect">Show:</label>
+      <select id="archiveRangeSelect">
+        <option value="1">Last 1 year</option>
+        <option value="3" selected>Last 3 years</option>
+        <option value="5">Last 5 years</option>
+        <option value="10">Last 10 years</option>
+        <option value="all">Full record</option>
+      </select>
+    </div>
   </div>
 
   <div class="chart-card">
@@ -152,12 +182,12 @@ function fmtTimeLST(dtLst) {
   });
 }
 
-async function fetchRealtime() {
-  const since = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
+async function fetchRealtime(days) {
+  const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
   const params = new URLSearchParams({
     STATION_NUMBER: STATION,
     f: 'json',
-    limit: '5000',
+    limit: '10000',
     sortby: 'DATETIME',
     datetime: `${since}/..`,
   });
@@ -239,11 +269,13 @@ function renderLiveChart(rows) {
 async function loadLive() {
   const status = document.getElementById('status');
   const btn = document.getElementById('refreshBtn');
+  const days = parseInt(document.getElementById('liveRangeSelect').value, 10);
+  document.getElementById('liveChartTitle').textContent = `Water level · last ${days} days`;
   btn.disabled = true;
   status.classList.remove('error');
   status.textContent = 'Loading live data from Environment Canada…';
   try {
-    const rows = await fetchRealtime();
+    const rows = await fetchRealtime(days);
     if (!rows.length) throw new Error('No recent readings returned.');
     renderConditions(rows);
     renderLiveChart(rows);
@@ -279,31 +311,34 @@ function dateLabel(dateStr) {
 }
 
 function recentWindow(rows, years) {
-  const cutoff = new Date();
-  cutoff.setFullYear(cutoff.getFullYear() - years);
-  const cutoffStr = cutoff.toISOString().slice(0, 10);
+  // Anchored to the last date actually present in the archive, not to
+  // "today" -- the validated daily-mean collection lags behind real time
+  // by months, so anchoring to today would leave a permanent empty tail.
+  if (years === 'all' || !rows.length) return rows;
+  const anchor = new Date(rows[rows.length - 1].date + 'T00:00:00Z');
+  anchor.setUTCFullYear(anchor.getUTCFullYear() - years);
+  const cutoffStr = anchor.toISOString().slice(0, 10);
   return rows.filter(r => r.date >= cutoffStr);
 }
 
 let archiveRows = null;
 
-async function loadArchive() {
+function renderArchiveCharts() {
+  if (!archiveRows) return;
   const levelStatus = document.getElementById('levelArchiveStatus');
   const dischargeStatus = document.getElementById('dischargeArchiveStatus');
-  try {
-    const resp = await fetch('data/river-01AK003-daily.csv');
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const allRows = parseDailyCSV(await resp.text());
-    if (!allRows.length) throw new Error('No archived days yet.');
-    archiveRows = allRows;
+  const rangeSel = document.getElementById('archiveRangeSelect').value;
+  const years = rangeSel === 'all' ? 'all' : parseInt(rangeSel, 10);
+  const allRows = archiveRows;
 
-    const maxLevelRow = allRows.reduce((a, b) => (b.level_m !== null && (a === null || b.level_m > a.level_m)) ? b : a, null);
-    const maxDischargeRow = allRows.reduce((a, b) => (b.discharge_m3s !== null && (a === null || b.discharge_m3s > a.discharge_m3s)) ? b : a, null);
+  const maxLevelRow = allRows.reduce((a, b) => (b.level_m !== null && (a === null || b.level_m > a.level_m)) ? b : a, null);
+  const maxDischargeRow = allRows.reduce((a, b) => (b.discharge_m3s !== null && (a === null || b.discharge_m3s > a.discharge_m3s)) ? b : a, null);
 
-    const recent = recentWindow(allRows, 3);
-    const labels = recent.map(r => dateLabel(r.date));
+  const recent = recentWindow(allRows, years);
+  const labels = recent.map(r => dateLabel(r.date));
+  const rangeLabel = years === 'all' ? 'the full record' : `the last ${years} year${years === 1 ? '' : 's'} of validated data`;
 
-    if (levelChart) levelChart.destroy();
+  if (levelChart) levelChart.destroy();
     levelChart = new Chart(document.getElementById('levelChart'), {
       type: 'line',
       data: {
@@ -357,12 +392,26 @@ async function loadArchive() {
       },
     });
 
-    const first = allRows[0].date, last = allRows[allRows.length - 1].date;
-    const maxLevelText = maxLevelRow ? ` Record high in this archive: ${maxLevelRow.level_m.toFixed(2)} m on ${maxLevelRow.date}.` : '';
-    levelStatus.textContent = `Full validated record: ${first} to ${last} (${allRows.length} days). Showing the last 3 years below.${maxLevelText}`;
+  const first = allRows[0].date, last = allRows[allRows.length - 1].date;
+  const maxLevelText = maxLevelRow ? ` Record high in this archive: ${maxLevelRow.level_m.toFixed(2)} m on ${maxLevelRow.date}.` : '';
+  levelStatus.classList.remove('error');
+  levelStatus.textContent = `Full validated record: ${first} to ${last} (${allRows.length} days, last validated ${last}). Showing ${rangeLabel}.${maxLevelText}`;
 
-    const maxDischargeText = maxDischargeRow ? ` Record high in this archive: ${Math.round(maxDischargeRow.discharge_m3s).toLocaleString()} m³/s on ${maxDischargeRow.date}.` : '';
-    dischargeStatus.textContent = `Showing the last 3 years.${maxDischargeText}`;
+  const maxDischargeText = maxDischargeRow ? ` Record high in this archive: ${Math.round(maxDischargeRow.discharge_m3s).toLocaleString()} m³/s on ${maxDischargeRow.date}.` : '';
+  dischargeStatus.classList.remove('error');
+  dischargeStatus.textContent = `Showing ${rangeLabel}.${maxDischargeText}`;
+}
+
+async function loadArchive() {
+  const levelStatus = document.getElementById('levelArchiveStatus');
+  const dischargeStatus = document.getElementById('dischargeArchiveStatus');
+  try {
+    const resp = await fetch('data/river-01AK003-daily.csv');
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const allRows = parseDailyCSV(await resp.text());
+    if (!allRows.length) throw new Error('No archived days yet.');
+    archiveRows = allRows;
+    renderArchiveCharts();
   } catch (err) {
     levelStatus.classList.add('error');
     levelStatus.textContent = `Couldn't load the validated archive (${err.message}).`;
@@ -372,6 +421,8 @@ async function loadArchive() {
 }
 
 document.getElementById('refreshBtn').addEventListener('click', loadLive);
+document.getElementById('liveRangeSelect').addEventListener('change', loadLive);
+document.getElementById('archiveRangeSelect').addEventListener('change', renderArchiveCharts);
 loadLive();
 loadArchive();
 setInterval(loadLive, 15 * 60 * 1000);
