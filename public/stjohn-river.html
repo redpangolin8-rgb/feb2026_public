@@ -155,12 +155,15 @@
   Data: <a href="https://api.weather.gc.ca/collections/hydrometric-realtime" target="_blank" rel="noopener noreferrer">Environment and Climate Change Canada</a>'s
   hydrometric OGC API, station 01AK003 (Saint John River at Fredericton, NB), operated with the New Brunswick Department
   of Environment and Local Government. The live chart above is fetched directly in your browser each time this page
-  loads/refreshes from the <code>hydrometric-realtime</code> collection (last ~30 days, 5–15 min resolution, provisional
-  — <strong>level only</strong>, discharge isn't computed in real time for this station).
+  loads/refreshes from the <code>hydrometric-realtime</code> collection (last ~30 days, 5–15 min resolution, provisional).
   <br>
-  <strong>Validated daily record:</strong> the two charts below it come from ECCC's <code>hydrometric-daily-mean</code>
-  collection — the QA'd historical record (level and discharge both), fetched and committed by a scheduled weekly job.
-  It lags behind the live feed, often by weeks, since each day's value has to be validated first.
+  <strong>No discharge for this station:</strong> ECCC's record for 01AK003 — live and the full validated archive back to
+  1929 alike — has never once included a discharge (flow) figure, only water level. The discharge chart only appears if
+  that ever changes.
+  <br>
+  <strong>Validated daily record:</strong> the level chart below comes from ECCC's <code>hydrometric-daily-mean</code>
+  collection — the QA'd historical record, fetched and committed by a scheduled weekly job. It lags well behind the live
+  feed (often by a year or more), since each day's value has to be validated first.
   <br>
   <strong>Flood stage:</strong> 6.5 m is the commonly cited flood stage for Fredericton (per City of Fredericton/NB EMO
   River Watch reporting), shown as a reference line on the level chart. This page just compares the raw number to that
@@ -310,15 +313,18 @@ function dateLabel(dateStr) {
   return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-CA', { year: 'numeric', month: 'short', day: 'numeric' });
 }
 
-function recentWindow(rows, years) {
-  // Anchored to the last date actually present in the archive, not to
-  // "today" -- the validated daily-mean collection lags behind real time
-  // by months, so anchoring to today would leave a permanent empty tail.
-  if (years === 'all' || !rows.length) return rows;
-  const anchor = new Date(rows[rows.length - 1].date + 'T00:00:00Z');
+function recentWindow(rows, years, anchorDate) {
+  // Anchored to the last date with an actual reading, not to "today" --
+  // the validated daily-mean collection lags behind real time by months
+  // (and its last few rows before that are placeholders with no value
+  // yet either), so anchoring to today would leave a permanent empty tail.
+  if (!rows.length) return rows;
+  const filtered = rows.filter(r => r.date <= anchorDate);
+  if (years === 'all') return filtered;
+  const anchor = new Date(anchorDate + 'T00:00:00Z');
   anchor.setUTCFullYear(anchor.getUTCFullYear() - years);
   const cutoffStr = anchor.toISOString().slice(0, 10);
-  return rows.filter(r => r.date >= cutoffStr);
+  return filtered.filter(r => r.date >= cutoffStr);
 }
 
 let archiveRows = null;
@@ -327,49 +333,58 @@ function renderArchiveCharts() {
   if (!archiveRows) return;
   const levelStatus = document.getElementById('levelArchiveStatus');
   const dischargeStatus = document.getElementById('dischargeArchiveStatus');
+  const dischargeCanvas = document.getElementById('dischargeChart');
   const rangeSel = document.getElementById('archiveRangeSelect').value;
   const years = rangeSel === 'all' ? 'all' : parseInt(rangeSel, 10);
   const allRows = archiveRows;
 
   const maxLevelRow = allRows.reduce((a, b) => (b.level_m !== null && (a === null || b.level_m > a.level_m)) ? b : a, null);
   const maxDischargeRow = allRows.reduce((a, b) => (b.discharge_m3s !== null && (a === null || b.discharge_m3s > a.discharge_m3s)) ? b : a, null);
+  const hasDischarge = maxDischargeRow !== null;
 
-  const recent = recentWindow(allRows, years);
+  // The last row in the file can be a placeholder (date present, no
+  // value yet) -- anchor on the last row that actually has a level.
+  const lastValidLevelRow = [...allRows].reverse().find(r => r.level_m !== null);
+  const anchorDate = lastValidLevelRow ? lastValidLevelRow.date : allRows[allRows.length - 1].date;
+
+  const recent = recentWindow(allRows, years, anchorDate);
   const labels = recent.map(r => dateLabel(r.date));
   const rangeLabel = years === 'all' ? 'the full record' : `the last ${years} year${years === 1 ? '' : 's'} of validated data`;
 
   if (levelChart) levelChart.destroy();
-    levelChart = new Chart(document.getElementById('levelChart'), {
-      type: 'line',
-      data: {
-        labels,
-        datasets: [
-          {
-            label: 'Water level (m)',
-            data: recent.map(r => r.level_m),
-            borderColor: 'rgba(47,111,143,1)', backgroundColor: 'transparent',
-            borderWidth: 1.5, pointRadius: 0, tension: 0.1, spanGaps: true,
-          },
-          {
-            label: 'Flood stage (6.5 m)',
-            data: recent.map(() => FLOOD_STAGE_M),
-            borderColor: 'rgba(168,62,62,0.6)', backgroundColor: 'transparent',
-            borderWidth: 1.5, borderDash: [6, 4], pointRadius: 0,
-          },
-        ],
-      },
-      options: {
-        responsive: true,
-        interaction: { mode: 'index', intersect: false },
-        scales: {
-          x: { ticks: { maxRotation: 45, autoSkip: true, maxTicksLimit: 20 } },
-          y: { title: { display: true, text: 'metres' } },
+  levelChart = new Chart(document.getElementById('levelChart'), {
+    type: 'line',
+    data: {
+      labels,
+      datasets: [
+        {
+          label: 'Water level (m)',
+          data: recent.map(r => r.level_m),
+          borderColor: 'rgba(47,111,143,1)', backgroundColor: 'transparent',
+          borderWidth: 1.5, pointRadius: 0, tension: 0.1, spanGaps: true,
         },
+        {
+          label: 'Flood stage (6.5 m)',
+          data: recent.map(() => FLOOD_STAGE_M),
+          borderColor: 'rgba(168,62,62,0.6)', backgroundColor: 'transparent',
+          borderWidth: 1.5, borderDash: [6, 4], pointRadius: 0,
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      interaction: { mode: 'index', intersect: false },
+      scales: {
+        x: { ticks: { maxRotation: 45, autoSkip: true, maxTicksLimit: 20 } },
+        y: { title: { display: true, text: 'metres' } },
       },
-    });
+    },
+  });
 
-    if (dischargeChart) dischargeChart.destroy();
-    dischargeChart = new Chart(document.getElementById('dischargeChart'), {
+  if (dischargeChart) { dischargeChart.destroy(); dischargeChart = null; }
+  if (hasDischarge) {
+    dischargeCanvas.style.display = '';
+    dischargeChart = new Chart(dischargeCanvas, {
       type: 'line',
       data: {
         labels,
@@ -391,15 +406,22 @@ function renderArchiveCharts() {
         },
       },
     });
+  } else {
+    dischargeCanvas.style.display = 'none';
+  }
 
-  const first = allRows[0].date, last = allRows[allRows.length - 1].date;
+  const first = allRows[0].date;
   const maxLevelText = maxLevelRow ? ` Record high in this archive: ${maxLevelRow.level_m.toFixed(2)} m on ${maxLevelRow.date}.` : '';
   levelStatus.classList.remove('error');
-  levelStatus.textContent = `Full validated record: ${first} to ${last} (${allRows.length} days, last validated ${last}). Showing ${rangeLabel}.${maxLevelText}`;
+  levelStatus.textContent = `Full validated record: ${first} to ${anchorDate} (${allRows.length} days tracked, last validated reading ${anchorDate}). Showing ${rangeLabel}.${maxLevelText}`;
 
-  const maxDischargeText = maxDischargeRow ? ` Record high in this archive: ${Math.round(maxDischargeRow.discharge_m3s).toLocaleString()} m³/s on ${maxDischargeRow.date}.` : '';
   dischargeStatus.classList.remove('error');
-  dischargeStatus.textContent = `Showing ${rangeLabel}.${maxDischargeText}`;
+  if (hasDischarge) {
+    const maxDischargeText = ` Record high in this archive: ${Math.round(maxDischargeRow.discharge_m3s).toLocaleString()} m³/s on ${maxDischargeRow.date}.`;
+    dischargeStatus.textContent = `Showing ${rangeLabel}.${maxDischargeText}`;
+  } else {
+    dischargeStatus.textContent = `Environment Canada does not publish a discharge figure for this station (01AK003) -- every day in the archive has a water level but no discharge value, live or historical. Only level is measured/reported here.`;
+  }
 }
 
 async function loadArchive() {
