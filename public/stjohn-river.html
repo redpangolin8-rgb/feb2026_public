@@ -161,16 +161,21 @@
   1929 alike — has never once included a discharge (flow) figure, only water level. The discharge chart only appears if
   that ever changes.
   <br>
-  <strong>Validated daily record:</strong> the blue line in the level chart below comes from ECCC's
-  <code>hydrometric-daily-mean</code> collection — the QA'd historical record, fetched and committed by a scheduled
-  weekly job. It lags well behind the live feed (often by a year or more), since each day's value has to be validated
-  first.
+  <strong>Validated daily record (blue, solid):</strong> from ECCC's <code>hydrometric-daily-mean</code> collection —
+  the QA'd historical record. It lags well behind real time (often by a year or more), since each day's value has to be
+  validated first.
   <br>
-  <strong>Live/preliminary bridge:</strong> the orange dashed line picks up where validation leaves off — it's a daily
-  mean of whatever <code>hydrometric-realtime</code> still has on hand for that stretch, fetched directly in your
-  browser, unvalidated. The real-time feed's retention is what it is (documented as ~30 days); if it doesn't reach back
-  far enough to meet the validated line, that remaining stretch is a genuine gap in what ECCC publishes anywhere, not a
-  bug in this page — the status line above the chart says so explicitly when it happens.
+  <strong>Provisional daily record (teal, dashed):</strong> <a href="https://wateroffice.ec.gc.ca/" target="_blank" rel="noopener noreferrer">wateroffice.ec.gc.ca</a>
+  separately publishes a not-yet-validated daily-mean water level for the past 60 months, well before that day's value
+  clears full validation. Both of these are fetched server-side by a scheduled weekly job and committed into the same
+  archive file — the provisional line only fills in days the validated line doesn't have yet, and is replaced by the
+  validated value once that catches up.
+  <br>
+  <strong>Live bridge (orange, dashed):</strong> for whatever's even more recent than the weekly job's last run, the
+  chart also fetches <code>hydrometric-realtime</code> directly in your browser (last ~30 days, 5–15 min resolution) and
+  averages it to a daily mean. If even that doesn't reach back far enough to meet the provisional/validated line, the
+  status line above the chart names the remaining gap explicitly — that's a genuine hole in what ECCC publishes
+  anywhere, not a bug in this page.
   <br>
   <strong>Flood stage:</strong> 6.5 m is the commonly cited flood stage for Fredericton (per City of Fredericton/NB EMO
   River Watch reporting), shown as a reference line on the level chart. This page just compares the raw number to that
@@ -316,6 +321,8 @@ async function loadLive() {
   }
 }
 
+const CSV_STRING_FIELDS = new Set(['date', 'level_source']);
+
 function parseDailyCSV(text) {
   const lines = text.split(/\r?\n/).filter(l => l.trim().length);
   const header = lines[0].split(',');
@@ -325,7 +332,7 @@ function parseDailyCSV(text) {
     const row = {};
     header.forEach((h, idx) => {
       const raw = cols[idx];
-      row[h] = (raw === undefined || raw === '') ? null : (h === 'date' ? raw : parseFloat(raw));
+      row[h] = (raw === undefined || raw === '') ? null : (CSV_STRING_FIELDS.has(h) ? raw : parseFloat(raw));
     });
     rows.push(row);
   }
@@ -408,10 +415,16 @@ function renderArchiveCharts() {
       labels,
       datasets: [
         {
-          label: 'Water level (m), validated',
-          data: recent.map(r => r.level_m).concat(overlay.map(() => null)),
+          label: 'Water level (m), final',
+          data: recent.map(r => r.level_source === 'final' ? r.level_m : null).concat(overlay.map(() => null)),
           borderColor: 'rgba(47,111,143,1)', backgroundColor: 'transparent',
           borderWidth: 1.5, pointRadius: 0, tension: 0.1, spanGaps: true,
+        },
+        {
+          label: 'Water level (m), provisional (WaterOffice)',
+          data: recent.map(r => r.level_source === 'provisional' ? r.level_m : null).concat(overlay.map(() => null)),
+          borderColor: 'rgba(90,160,180,1)', backgroundColor: 'transparent',
+          borderWidth: 1.5, borderDash: [5, 3], pointRadius: 0, tension: 0.1, spanGaps: true,
         },
         {
           label: 'Water level (m), live/preliminary',
@@ -468,20 +481,30 @@ function renderArchiveCharts() {
 
   const first = allRows[0].date;
   const maxLevelText = maxLevelRow ? ` Record high in this archive: ${maxLevelRow.level_m.toFixed(2)} m on ${maxLevelRow.date}.` : '';
+
+  const lastFinalRow = [...allRows].reverse().find(r => r.level_source === 'final' && r.level_m !== null);
+  const provisionalCount = allRows.filter(r => r.level_source === 'provisional').length;
+  const finalText = lastFinalRow
+    ? ` Blue = final/validated through ${lastFinalRow.date}.`
+    : '';
+  const provisionalText = provisionalCount
+    ? ` Teal dashed = ${provisionalCount} day(s) of WaterOffice's provisional daily means, filling forward to ${anchorDate}.`
+    : '';
+
   let overlayText;
   if (overlay.length) {
     const gapDays = daysBetween(anchorDate, overlay[0].date) - 1;
     const gapText = gapDays > 0
-      ? ` There's still a ${gapDays}-day gap (${anchorDate} to ${overlay[0].date}) that neither the validated archive nor the real-time feed's retention covers.`
+      ? ` There's still a ${gapDays}-day gap (${anchorDate} to ${overlay[0].date}) that neither source covers.`
       : '';
-    overlayText = ` Orange: ${overlay.length} day(s) of live/preliminary daily-mean readings bridging forward to ${overlay[overlay.length - 1].date}, not yet validated.${gapText}`;
+    overlayText = ` Orange dashed = ${overlay.length} day(s) of live (client-side) daily means bridging further to ${overlay[overlay.length - 1].date}.${gapText}`;
   } else if (liveOverlayError) {
     overlayText = ` Couldn't fetch live readings to bridge forward from ${anchorDate} (${liveOverlayError}).`;
   } else {
-    overlayText = ` The real-time feed had no readings reaching back to ${anchorDate} -- its retention doesn't go back that far, so no bridge is shown.`;
+    overlayText = '';
   }
   levelStatus.classList.remove('error');
-  levelStatus.textContent = `Full validated record: ${first} to ${anchorDate} (${allRows.length} days tracked, last validated reading ${anchorDate}). Showing ${rangeLabel}.${maxLevelText}${overlayText}`;
+  levelStatus.textContent = `Full record tracked: ${first} to ${anchorDate} (${allRows.length} days). Showing ${rangeLabel}.${maxLevelText}${finalText}${provisionalText}${overlayText}`;
 
   dischargeStatus.classList.remove('error');
   if (hasDischarge) {
